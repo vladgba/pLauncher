@@ -56,10 +56,12 @@ object Panels {
         }
         val search = EditText(a).apply { hint = "Search apps"; setSingleLine(true) }
         val hidden = CheckBox(a).apply { text = "Show hidden apps" }
+        val widgetsBtn = android.widget.Button(a).apply { text = "Widgets" }
         val contents = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             background = cardBackground(a)
+            addView(widgetsBtn, LinearLayout.LayoutParams(-1, -2))
             addView(search, LinearLayout.LayoutParams(-1, -2))
             addView(hidden, LinearLayout.LayoutParams(-1, -2))
             addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -95,6 +97,7 @@ object Panels {
                 panel.draggables += icon
             }
         }
+        widgetsBtn.setOnClickListener { panel.close(); pickWidget(a) }
         hidden.setOnCheckedChangeListener { _, _ -> refresh() }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}

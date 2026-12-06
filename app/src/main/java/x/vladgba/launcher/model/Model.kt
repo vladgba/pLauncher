@@ -44,9 +44,14 @@ sealed class GridItem(id: Long) : HomeItem(id) {
     var needsPlacement = false
 }
 
+/** A widget in the dock: fills [slots] neighbouring dock slots starting at [slot] (never crossing a dock page). */
+class DockWidget(val id: Long, var appWidgetId: Int, val provider: String, var slot: Int, var slots: Int)
+
 class AppItem(id: Long, val component: String) : GridItem(id)
 
 class FolderItem(id: Long, var title: String, val apps: MutableList<String>) : GridItem(id)
+
+class ShortcutItem(id: Long, val pkg: String, val shortcutId: String, var label: String) : GridItem(id)
 
 /**
  * Widgets ignore the grid: free position and size, stored in dp relative to the page content area.
@@ -251,15 +256,10 @@ class WorkspaceModel {
     val hidden = HashSet<String>()
     /** Apps intentionally kept in the drawer instead of being placed on home pages. */
     val drawerOnly = HashSet<String>()
-    /** Apps and folders pinned to the dock, ordered across horizontally scrollable pages. */
-    val dock = ArrayList<String>()
-    val dockFolders = ArrayList<FolderItem>()
-
-    fun dockFolder(entry: String): FolderItem? {
-        if (!entry.startsWith("folder:")) return null
-        val id = entry.removePrefix("folder:").toLongOrNull() ?: return null
-        return dockFolders.firstOrNull { it.id == id }
-    }
+    /** Grid items (apps, folders, shortcuts) pinned to the dock, ordered across horizontally scrollable pages. */
+    val dockItems = ArrayList<GridItem?>()
+    /** Widgets pinned to the dock; their slots hold no dock items. */
+    val dockWidgets = ArrayList<DockWidget>()
 
     /** Per-app label override (component → text). */
     val customLabels = HashMap<String, String>()
@@ -303,8 +303,13 @@ class WorkspaceModel {
             }
         }
         set.addAll(customIcons.keys)
-        for (c in dock) if (c.isNotEmpty() && !c.startsWith("folder:")) set.add(c)
-        for (f in dockFolders) set.addAll(f.apps)
+        for (d in dockItems) {
+            when (d) {
+                is AppItem -> set.add(d.component)
+                is FolderItem -> set.addAll(d.apps)
+                else -> {}
+            }
+        }
         return set
     }
 
@@ -471,41 +476,53 @@ class WorkspaceModel {
      * @param pageWdp,pageHdp page content size; when given (backups), widgets also get their
      * geometry as page fractions ("rel") so they can be scaled to another device's screen.
      */
+    private fun itemToJson(item: HomeItem, withRel: Boolean, pageWdp: Float, pageHdp: Float): JSONObject {
+        val o = JSONObject()
+            .put("id", item.id).put("px", item.pageX).put("py", item.pageY).put("z", item.z)
+        when (item) {
+            is AppItem -> o.put("type", "app").put("component", item.component)
+                .put("cx", item.cellX).put("cy", item.cellY).put("span", item.span.toDouble())
+
+            is FolderItem -> o.put("type", "folder").put("title", item.title)
+                .put("apps", JSONArray(item.apps))
+                .put("cx", item.cellX).put("cy", item.cellY).put("span", item.span.toDouble())
+
+            is ShortcutItem -> o.put("type", "shortcut").put("pkg", item.pkg)
+                .put("shortcutId", item.shortcutId).put("label", item.label)
+                .put("cx", item.cellX).put("cy", item.cellY).put("span", item.span.toDouble())
+
+            is WidgetItem -> o.put("type", "widget").put("widgetId", item.appWidgetId)
+                .put("provider", item.provider)
+                .put("x", item.x.toDouble()).put("y", item.y.toDouble())
+                .put("w", item.w.toDouble()).put("h", item.h.toDouble())
+                .put("snap", item.snap)
+                .put("removePadding", item.removePadding)
+                .apply {
+                    if (withRel) put("rel", JSONArray().put(item.x.toDouble() / pageWdp)
+                        .put(item.y.toDouble() / pageHdp).put(item.w.toDouble() / pageWdp)
+                        .put(item.h.toDouble() / pageHdp))
+                }
+        }
+        return o
+    }
+
     fun toJson(pageWdp: Float = 0f, pageHdp: Float = 0f): JSONObject {
         val withRel = usablePage(pageWdp, pageHdp)
         val arr = JSONArray()
-        for (item in items) {
-            val o = JSONObject()
-                .put("id", item.id).put("px", item.pageX).put("py", item.pageY).put("z", item.z)
-            when (item) {
-                is AppItem -> o.put("type", "app").put("component", item.component)
-                    .put("cx", item.cellX).put("cy", item.cellY).put("span", item.span.toDouble())
-
-                is FolderItem -> o.put("type", "folder").put("title", item.title)
-                    .put("apps", JSONArray(item.apps))
-                    .put("cx", item.cellX).put("cy", item.cellY).put("span", item.span.toDouble())
-
-                is WidgetItem -> o.put("type", "widget").put("widgetId", item.appWidgetId)
-                    .put("provider", item.provider)
-                    .put("x", item.x.toDouble()).put("y", item.y.toDouble())
-                    .put("w", item.w.toDouble()).put("h", item.h.toDouble())
-                    .put("snap", item.snap)
-                    .put("removePadding", item.removePadding)
-                    .apply {
-                        if (withRel) put("rel", JSONArray().put(item.x.toDouble() / pageWdp)
-                            .put(item.y.toDouble() / pageHdp).put(item.w.toDouble() / pageWdp)
-                            .put(item.h.toDouble() / pageHdp))
-                    }
-            }
-            arr.put(o)
+        for (item in items) arr.put(itemToJson(item, withRel, pageWdp, pageHdp))
+        val dockArr = JSONArray()
+        for (d in dockItems) {
+            if (d == null) dockArr.put(JSONObject.NULL)
+            else dockArr.put(itemToJson(d, false, 0f, 0f))
         }
         return JSONObject().put("version", 1).put("nextId", nextId)
             .put("config", config.toJson()).put("items", arr)
             .put("hidden", JSONArray(hidden.sorted()))
             .put("drawerOnly", JSONArray(drawerOnly.sorted()))
-            .put("dock", JSONArray(dock))
-            .put("dockFolders", JSONArray().apply {
-                for (f in dockFolders) put(JSONObject().put("id", f.id).put("title", f.title).put("apps", JSONArray(f.apps)))
+            .put("dockItems", dockArr)
+            .put("dockWidgets", JSONArray().apply {
+                for (w in dockWidgets) put(JSONObject().put("id", w.id).put("widgetId", w.appWidgetId)
+                    .put("provider", w.provider).put("slot", w.slot).put("slots", w.slots))
             })
             .put("customLabels", JSONObject(customLabels as Map<*, *>))
             .put("customIcons", JSONObject(customIcons as Map<*, *>))
@@ -515,18 +532,78 @@ class WorkspaceModel {
     }
 
     companion object {
+        private fun itemFromJson(o: JSONObject): HomeItem? {
+            val id = o.getLong("id")
+            val item: HomeItem = when (o.optString("type")) {
+                "app" -> AppItem(id, o.getString("component")).apply {
+                    cellX = o.optInt("cx"); cellY = o.optInt("cy"); span = o.optDouble("span", 1.0).toFloat()
+                }
+                "folder" -> {
+                    val a = o.optJSONArray("apps") ?: JSONArray()
+                    FolderItem(id, o.optString("title", "Folder"),
+                        MutableList(a.length()) { a.getString(it) }).apply {
+                        cellX = o.optInt("cx"); cellY = o.optInt("cy"); span = o.optDouble("span", 1.0).toFloat()
+                    }
+                }
+                "shortcut" -> ShortcutItem(id, o.getString("pkg"), o.getString("shortcutId"), o.optString("label", "")).apply {
+                    cellX = o.optInt("cx"); cellY = o.optInt("cy"); span = o.optDouble("span", 1.0).toFloat()
+                }
+                "widget" -> WidgetItem(id, o.getInt("widgetId"), o.optString("provider")).apply {
+                    x = o.optDouble("x", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
+                    y = o.optDouble("y", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
+                    w = o.optDouble("w", 120.0).toFloat().takeIf { it.isFinite() } ?: 120f
+                    h = o.optDouble("h", 80.0).toFloat().takeIf { it.isFinite() } ?: 80f
+                    snap = o.optBoolean("snap", false)
+                    removePadding = o.optBoolean("removePadding", false)
+                    o.optJSONArray("rel")?.takeIf { it.length() == 4 }?.let { r ->
+                        val rf = FloatArray(4) { j -> r.optDouble(j, Double.NaN).toFloat() }
+                        if (validRelative(rf)) relative = rf
+                    }
+                }
+                else -> return null
+            }
+            item.pageX = o.optInt("px"); item.pageY = o.optInt("py"); item.z = o.optInt("z")
+            return item
+        }
+
         fun fromJson(root: JSONObject): WorkspaceModel {
             val m = WorkspaceModel()
             root.optJSONObject("config")?.let { m.config.readJson(it) }
             root.optJSONArray("hidden")?.let { h -> for (i in 0 until h.length()) m.hidden += h.getString(i) }
             root.optJSONArray("drawerOnly")?.let { d -> for (i in 0 until d.length()) m.drawerOnly += d.getString(i) }
-            root.optJSONArray("dock")?.let { d -> for (i in 0 until d.length()) m.dock += d.getString(i) }
-            root.optJSONArray("dockFolders")?.let { df ->
-                for (i in 0 until df.length()) {
-                    val o = df.getJSONObject(i)
-                    val apps = ArrayList<String>()
-                    o.optJSONArray("apps")?.let { a -> for (j in 0 until a.length()) apps += a.getString(j) }
-                    m.dockFolders += FolderItem(o.getLong("id"), o.optString("title", "Folder"), apps)
+            val dockArr = root.optJSONArray("dockItems")
+            if (dockArr != null) {
+                for (i in 0 until dockArr.length()) {
+                    val o = dockArr.optJSONObject(i)
+                    m.dockItems += if (o == null) null else itemFromJson(o) as? GridItem
+                }
+            } else {
+                val legacyFolders = HashMap<Long, FolderItem>()
+                root.optJSONArray("dockFolders")?.let { df ->
+                    for (i in 0 until df.length()) {
+                        val o = df.getJSONObject(i)
+                        val apps = ArrayList<String>()
+                        o.optJSONArray("apps")?.let { a -> for (j in 0 until a.length()) apps += a.getString(j) }
+                        val f = FolderItem(o.getLong("id"), o.optString("title", "Folder"), apps)
+                        legacyFolders[f.id] = f
+                    }
+                }
+                root.optJSONArray("dock")?.let { d ->
+                    for (i in 0 until d.length()) {
+                        val entry = d.getString(i)
+                        m.dockItems += when {
+                            entry.isEmpty() -> null
+                            entry.startsWith("folder:") -> entry.removePrefix("folder:").toLongOrNull()?.let { legacyFolders[it] }
+                            else -> AppItem(m.newId(), entry)
+                        }
+                    }
+                }
+            }
+            root.optJSONArray("dockWidgets")?.let { a ->
+                for (i in 0 until a.length()) {
+                    val o = a.optJSONObject(i) ?: continue
+                    m.dockWidgets += DockWidget(o.optLong("id"), o.optInt("widgetId", -1), o.optString("provider"),
+                        o.optInt("slot").coerceAtLeast(0), o.optInt("slots", 1).coerceAtLeast(1))
                 }
             }
             root.optJSONObject("customLabels")?.let { o -> for (k in o.keys()) m.customLabels[k] = o.getString(k) }
@@ -541,38 +618,11 @@ class WorkspaceModel {
             }
             val arr = root.optJSONArray("items") ?: JSONArray()
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val id = o.getLong("id")
-                val item: HomeItem = when (o.optString("type")) {
-                    "app" -> AppItem(id, o.getString("component")).apply {
-                        cellX = o.optInt("cx"); cellY = o.optInt("cy"); span = o.optDouble("span", 1.0).toFloat()
-                    }
-
-                    "folder" -> {
-                        val a = o.optJSONArray("apps") ?: JSONArray()
-                        FolderItem(id, o.optString("title", "Folder"),
-                            MutableList(a.length()) { a.getString(it) }).apply {
-                            cellX = o.optInt("cx"); cellY = o.optInt("cy"); span = o.optDouble("span", 1.0).toFloat()
-                        }
-                    }
-
-                    "widget" -> WidgetItem(id, o.getInt("widgetId"), o.optString("provider")).apply {
-                        x = o.finiteFloat("x", 0f); y = o.finiteFloat("y", 0f)
-                        w = o.finiteFloat("w", 100f).coerceAtLeast(1f)
-                        h = o.finiteFloat("h", 100f).coerceAtLeast(1f)
-                        snap = o.optBoolean("snap", false)
-                        removePadding = o.optBoolean("removePadding", false)
-                        relative = o.optJSONArray("rel")?.takeIf { it.length() == 4 }?.let { r ->
-                            FloatArray(4) { r.optDouble(it, Double.NaN).toFloat() }
-                        }?.takeIf(::validRelative)
-                    }
-
-                    else -> continue
-                }
-                item.pageX = o.optInt("px"); item.pageY = o.optInt("py"); item.z = o.optInt("z")
-                m.items += item
+                itemFromJson(arr.getJSONObject(i))?.let { m.items += it }
             }
-            m.nextId = max(root.optLong("nextId", 1L), (m.items.maxOfOrNull { it.id } ?: 0L) + 1)
+            val maxItemId = maxOf(m.items.maxOfOrNull { it.id } ?: 0L, m.dockItems.filterNotNull().maxOfOrNull { it.id } ?: 0L,
+                m.dockWidgets.maxOfOrNull { it.id } ?: 0L)
+            m.nextId = max(root.optLong("nextId", 1L), maxItemId + 1)
             return m
         }
     }

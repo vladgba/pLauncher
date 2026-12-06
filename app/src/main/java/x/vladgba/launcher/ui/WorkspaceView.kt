@@ -221,7 +221,22 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         if (scroller.computeScrollOffset()) {
             scrollTo(scroller.currX, scroller.currY)
             postInvalidateOnAnimation()
+        } else if (pageLayers && mode != Mode.SWIPE_H && mode != Mode.SWIPE_V) {
+            setPageLayers(false)
         }
+    }
+
+    private var pageLayers = false
+
+    /**
+     * While pages move, draw each one from a cached GPU texture instead of replaying every icon
+     * (clip paths, adaptive icons, text shadows) each frame. Dropped again once the pages settle.
+     */
+    private fun setPageLayers(on: Boolean) {
+        if (pageLayers == on) return
+        pageLayers = on
+        val type = if (on) LAYER_TYPE_HARDWARE else LAYER_TYPE_NONE
+        for (p in pages.values) p.setLayerType(type, null)
     }
 
     /** True when the given page is fully shown and not moving. */
@@ -239,6 +254,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         if (animate && width > 0) {
             val dist = hypot((tx - scrollX).toFloat(), (ty - scrollY).toFloat())
             val dur = (180 + 220 * (dist / width.coerceAtLeast(1))).toInt().coerceAtMost(420)
+            setPageLayers(true)
             scroller.startScroll(scrollX, scrollY, tx - scrollX, ty - scrollY, dur)
             postInvalidateOnAnimation()
         } else {
@@ -358,6 +374,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             return false
         }
         mode = if (horizontal) Mode.SWIPE_H else Mode.SWIPE_V
+        setPageLayers(true)
         downX = ev.x; downY = ev.y
         startScrollX = scrollX; startScrollY = scrollY
         parent?.requestDisallowInterceptTouchEvent(true)
@@ -411,6 +428,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         mode = Mode.IDLE
         pressedItem = null
         velocity?.recycle(); velocity = null
+        postInvalidateOnAnimation()
     }
 
     private fun track(ev: MotionEvent) {
@@ -579,7 +597,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         dragLayer.removeView(v)
         v.translationX = 0f; v.translationY = 0f
 
-        if (dragMoved && !cancelling && (item is AppItem || item is FolderItem) &&
+        if (dragMoved && !cancelling && item is GridItem && item.cellsCovered == 1 &&
             callbacks.onDockDrop(item, dragRawX, dragRawY)) {
             external = false
             if (pendingSync) { pendingSync = false; sync() }

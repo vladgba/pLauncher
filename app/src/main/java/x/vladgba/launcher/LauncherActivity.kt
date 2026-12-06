@@ -46,12 +46,14 @@ import x.vladgba.launcher.model.AppInfo
 import x.vladgba.launcher.model.AppItem
 import x.vladgba.launcher.model.AppRepository
 import x.vladgba.launcher.model.FolderItem
+import x.vladgba.launcher.model.ShortcutItem
 import x.vladgba.launcher.model.groupByPackage
 import x.vladgba.launcher.model.GridItem
 import x.vladgba.launcher.model.HomeItem
 import x.vladgba.launcher.model.IconCache
 import x.vladgba.launcher.model.IconBitmaps
 import x.vladgba.launcher.model.WidgetItem
+import x.vladgba.launcher.model.DockWidget
 import x.vladgba.launcher.model.WorkspaceModel
 import x.vladgba.launcher.model.WorkspaceStore
 import x.vladgba.launcher.ui.AppIconView
@@ -100,6 +102,8 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     private val unmaskedIcons = HashMap<String, Drawable?>()
 
     private var pendingWidgetId = -1
+    private var pendingDockSlot = -1
+    private var pendingDockSlots = 1
     private var pendingWidgetInfo: AppWidgetProviderInfo? = null
 
     /** Status/navigation bar + cutout insets, for overlays. */
@@ -110,7 +114,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     private var openPanel: DragSourcePanel? = null
     /** Folder an app is being dragged out of. */
     private var dragSourceFolder: FolderItem? = null
-    private var dragSourceDock: String? = null
+    private var dragSourceDock: GridItem? = null
     private var dragSourceDrawer: String? = null
     private var dockEdgeDirection = 0
     private val dockEdgeFlip = object : Runnable {
@@ -391,21 +395,24 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         val c = model.config
         val oldPage = dockScroll.scrollX / dockPageWidth
         dockPages.removeAllViews()
-        val pageCount = max(c.dockPages, (model.dock.size + c.dockColumns - 1) / c.dockColumns)
+        clearDockWidgetSlots()
+        val widgetEnd = model.dockWidgets.maxOfOrNull { it.slot + it.slots } ?: 0
+        val pageCount = max(c.dockPages, (max(model.dockItems.size, widgetEnd) + c.dockColumns - 1) / c.dockColumns)
         for (pageIndex in 0 until pageCount) {
             val start = pageIndex * c.dockColumns
-            val group = if (start < model.dock.size)
-                model.dock.subList(start, min(start + c.dockColumns, model.dock.size))
-            else emptyList()
             val page = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             dockPages.addView(page, LinearLayout.LayoutParams(dockPageWidth, -1))
-            for (component in group) {
-                if (component.isEmpty()) {
-                    page.addView(View(this), LinearLayout.LayoutParams(0, -1, 1f))
+            var slotIdx = start
+            while (slotIdx < start + c.dockColumns) {
+                val dw = model.dockWidgets.firstOrNull { it.slot == slotIdx }
+                if (dw != null) {
+                    page.addView(createDockWidgetView(dw), LinearLayout.LayoutParams(0, -1, dw.slots.toFloat()))
+                    slotIdx += dw.slots
                     continue
                 }
-                val folder = model.dockFolder(component)
-                if (component.startsWith("folder:") && folder == null) {
+                val item = model.dockItems.getOrNull(slotIdx)
+                slotIdx++
+                if (item == null) {
                     page.addView(View(this), LinearLayout.LayoutParams(0, -1, 1f))
                     continue
                 }
@@ -415,34 +422,14 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 var dragStartY = 0f
                 var dragging = false
                 var moved = false
-                val icon: View = if (folder != null) {
-                    createItemView(folder).also { v ->
-                        bindItemView(folder, v)
-                        v.setOnClickListener { Panels.openFolder(this@LauncherActivity, folder) }
-                    }
-                } else {
-                    AppIconView(this).apply {
-                        this.icon = iconFor(component)
-                        label = labelFor(component)
-                        showLabel = c.showLabels
-                        labelSizeSp = c.labelSize.toFloat()
-                        labelPosition = c.labelPosition
-                        iconScale = c.iconScale / 100f
-                        shape = c.iconShape
-                        applyHomePalette()
-                        labelShadow = c.labelShadow
-                        labelShadowStrength = c.labelShadowStrength
-                        setOnClickListener { launch(component, this) }
-                    }
+                val icon = createItemView(item).also { v ->
+                    v.tag = item
+                    bindItemView(item, v)
                 }
                 icon.setOnLongClickListener {
-                    val started = if (lastRawX == 0f) false else if (folder != null) {
-                        startDockFolderDrag(folder, component, lastRawX, lastRawY)
-                    } else {
-                        startDockAppDrag(component, lastRawX, lastRawY)
-                    }
+                    val started = if (lastRawX == 0f) false else startDockItemDrag(item, lastRawX, lastRawY)
                     if (!started) {
-                        if (folder != null) onItemLongPressReleased(folder, icon) else showAppMenu(component, icon, null)
+                        onItemLongPressReleased(item, icon)
                     } else {
                         icon.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         icon.isPressed = false
@@ -471,13 +458,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                             icon.alpha = 1f
                             if (!moved) {
                                 externalDragEnd(true)
-                                icon.post {
-                                    if (folder != null) onItemLongPressReleased(folder, icon)
-                                    else showAppMenu(component, icon, null)
-                                }
+                                icon.post { onItemLongPressReleased(item, icon) }
                             } else if (overDock(event.rawX, event.rawY)) {
                                 externalDragEnd(true)
-                                reorderDock(component, event.rawX)
+                                reorderDock(item, event.rawX)
                             } else externalDragEnd(false)
                             dragging = false
                         }
@@ -492,11 +476,62 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 }
                 page.addView(icon, LinearLayout.LayoutParams(0, -1, 1f))
             }
-            repeat(c.dockColumns - group.size) {
-                page.addView(View(this), LinearLayout.LayoutParams(0, -1, 1f))
-            }
         }
         dockScroll.post { dockScroll.scrollTo(oldPage.coerceAtMost((dockPages.childCount - 1).coerceAtLeast(0)) * dockPageWidth, 0) }
+    }
+
+    private fun dockSlotCovered(i: Int) = model.dockWidgets.any { i >= it.slot && i < it.slot + it.slots }
+
+    /** Moves dock items that sit under a dock widget to free slots elsewhere. */
+    private fun clearDockWidgetSlots() {
+        if (model.dockWidgets.isEmpty()) return
+        val moved = ArrayList<GridItem>()
+        for (i in model.dockItems.indices) {
+            val it = model.dockItems[i]
+            if (it != null && dockSlotCovered(i)) { moved += it; model.dockItems[i] = null }
+        }
+        for (item in moved) {
+            var i = 0
+            while (true) {
+                while (model.dockItems.size <= i) model.dockItems.add(null)
+                if (model.dockItems[i] == null && !dockSlotCovered(i)) { model.dockItems[i] = item; break }
+                i++
+            }
+        }
+        if (moved.isNotEmpty()) save()
+    }
+
+    private fun createDockWidgetView(dw: DockWidget): View {
+        val info = if (dw.appWidgetId == WidgetItem.NO_WIDGET_ID) null else widgetManager.getAppWidgetInfo(dw.appWidgetId)
+        val v: View = try {
+            if (info == null) throw IllegalStateException()
+            val hv = widgetHost.createView(this, dw.appWidgetId, info) as LauncherWidgetHostView
+            val d = resources.displayMetrics.density
+            val wDp = dockPageWidth / model.config.dockColumns * dw.slots / d
+            val hDp = model.config.dockHeight.toFloat()
+            hv.cornerRadiusDp = model.config.widgetCornerRadius
+            hv.updateWorkspaceSize(wDp, hDp)
+            hv.post { hv.updateWorkspaceSize(wDp, hDp) }
+            hv
+        } catch (e: Exception) {
+            TextView(this).apply {
+                text = "Widget unavailable"
+                setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 12f
+            }
+        }
+        v.setOnLongClickListener {
+            if (isLayoutLocked()) { toast("Layout is locked"); return@setOnLongClickListener true }
+            val pm = PopupMenu(Palette.menuContext(this), v)
+            pm.menu.add(0, 1, 0, "Remove from dock")
+            pm.setOnMenuItemClickListener {
+                model.dockWidgets.remove(dw)
+                if (dw.appWidgetId != WidgetItem.NO_WIDGET_ID) widgetHost.deleteAppWidgetId(dw.appWidgetId)
+                save(); rebuildDock(); true
+            }
+            pm.show()
+            true
+        }
+        return v
     }
 
     private fun overDock(rawX: Float, rawY: Float): Boolean {
@@ -508,7 +543,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     }
 
     private fun dockIndexAt(rawX: Float): Int {
-        if (dockPageWidth <= 0) return model.dock.size
+        if (dockPageWidth <= 0) return model.dockItems.size
         val p = IntArray(2)
         dockScroll.getLocationOnScreen(p)
         val x = (rawX - p[0]).coerceIn(0f, dockPageWidth.toFloat())
@@ -518,8 +553,8 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     }
 
     private fun trimDock() {
-        while (model.dock.isNotEmpty() && model.dock.last().isEmpty()) {
-            model.dock.removeAt(model.dock.lastIndex)
+        while (model.dockItems.isNotEmpty() && model.dockItems.last() == null) {
+            model.dockItems.removeAt(model.dockItems.lastIndex)
         }
     }
 
@@ -546,54 +581,13 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         dockEdgeDirection = 0
     }
 
-    private fun startDockFolderDrag(folder: FolderItem, entry: String, rawX: Float, rawY: Float): Boolean {
+    private fun startDockItemDrag(item: GridItem, rawX: Float, rawY: Float): Boolean {
         if (isLayoutLocked()) return false
         val page = workspace.currentPage ?: return false
-        val ghost = createItemView(folder)
-        ghost.tag = folder
-        bindItemView(folder, ghost)
-        dragSourceDock = entry
-        val ok = workspace.beginExternalDrag(folder, ghost,
-            page.cellW.toInt().coerceAtLeast(dpi(48f)),
-            page.cellH.toInt().coerceAtLeast(dpi(48f)), rawX, rawY)
-        if (!ok) dragSourceDock = null
-        return ok
-    }
-
-    private fun moveFolderToDock(folder: FolderItem, targetIndex: Int = -1) {
-        if (!model.config.dockEnabled) {
-            model.config.dockEnabled = true
-            updateHomeChrome()
-        }
-        model.items.remove(folder)
-        if (model.dockFolders.none { it.id == folder.id }) model.dockFolders += folder
-        val entry = "folder:${folder.id}"
-        val prev = model.dock.indexOf(entry)
-        if (prev >= 0) model.dock[prev] = ""
-        if (targetIndex < 0) {
-            val emptyIdx = model.dock.indexOf("")
-            if (emptyIdx >= 0) model.dock[emptyIdx] = entry else model.dock.add(entry)
-        } else {
-            while (model.dock.size <= targetIndex) model.dock.add("")
-            if (model.dock[targetIndex].isEmpty()) {
-                model.dock[targetIndex] = entry
-            } else {
-                model.dock.add(targetIndex, entry)
-            }
-        }
-        trimDock()
-        saveAndSync()
-        rebuildDock()
-    }
-
-    private fun startDockAppDrag(component: String, rawX: Float, rawY: Float): Boolean {
-        if (isLayoutLocked()) return false
-        val page = workspace.currentPage ?: return false
-        val item = AppItem(model.newId(), component)
         val ghost = createItemView(item)
         ghost.tag = item
         bindItemView(item, ghost)
-        dragSourceDock = component
+        dragSourceDock = item
         val ok = workspace.beginExternalDrag(item, ghost,
             page.cellW.toInt().coerceAtLeast(dpi(48f)),
             page.cellH.toInt().coerceAtLeast(dpi(48f)), rawX, rawY)
@@ -601,15 +595,48 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         return ok
     }
 
-    private fun reorderDock(component: String, rawX: Float) {
+    private fun moveItemToDock(item: GridItem, targetIndex: Int = -1) {
+        if (item.cellsCovered > 1) return
+        if (!model.config.dockEnabled) {
+            model.config.dockEnabled = true
+            updateHomeChrome()
+        }
+        model.items.remove(item)
+        if (item is AppItem) {
+            model.hidden.remove(item.component)
+            model.drawerOnly.remove(item.component)
+            for (folder in model.folders()) {
+                folder.apps.remove(item.component)
+                if (folder.apps.isEmpty()) model.items.remove(folder)
+            }
+        }
+        val prev = model.dockItems.indexOf(item)
+        if (prev >= 0) model.dockItems[prev] = null
+        if (targetIndex < 0) {
+            val emptyIdx = model.dockItems.indexOf(null)
+            if (emptyIdx >= 0) model.dockItems[emptyIdx] = item else model.dockItems.add(item)
+        } else {
+            while (model.dockItems.size <= targetIndex) model.dockItems.add(null)
+            if (model.dockItems[targetIndex] == null) {
+                model.dockItems[targetIndex] = item
+            } else {
+                model.dockItems.add(targetIndex, item)
+            }
+        }
+        trimDock()
+        saveAndSync()
+        rebuildDock()
+    }
+
+    private fun reorderDock(item: GridItem, rawX: Float) {
         val target = dockIndexAt(rawX)
-        val srcIdx = model.dock.indexOf(component)
+        val srcIdx = model.dockItems.indexOf(item)
         if (srcIdx < 0) return
-        while (model.dock.size <= target) model.dock.add("")
+        while (model.dockItems.size <= target) model.dockItems.add(null)
         if (target == srcIdx) return
-        val displaced = model.dock[target]
-        model.dock[target] = component
-        model.dock[srcIdx] = displaced
+        val displaced = model.dockItems[target]
+        model.dockItems[target] = item
+        model.dockItems[srcIdx] = displaced
         trimDock()
         save()
         rebuildDock()
@@ -617,38 +644,32 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     fun openAppDrawer() { Panels.openAppDrawer(this) }
 
-    private fun moveToDock(component: String, targetIndex: Int = -1) {
-        if (component !in apps) return
-        if (!model.config.dockEnabled) {
-            model.config.dockEnabled = true
-            updateHomeChrome()
-        }
-        model.hidden.remove(component)
-        model.drawerOnly.remove(component)
-        model.items.removeAll { it is AppItem && it.component == component }
-        for (folder in model.folders()) {
-            folder.apps.remove(component)
-            if (folder.apps.isEmpty()) model.items.remove(folder)
-        }
-        val prev = model.dock.indexOf(component)
-        if (prev >= 0) model.dock[prev] = ""
-        if (targetIndex < 0) {
-            val emptyIdx = model.dock.indexOf("")
-            if (emptyIdx >= 0) model.dock[emptyIdx] = component else model.dock.add(component)
-        } else {
-            while (model.dock.size <= targetIndex) model.dock.add("")
-            if (model.dock[targetIndex].isEmpty()) {
-                model.dock[targetIndex] = component
-            } else {
-                model.dock.add(targetIndex, component)
+    private fun dockComponents(): Set<String> {
+        val set = HashSet<String>()
+        for (d in model.dockItems) {
+            when (d) {
+                is AppItem -> set.add(d.component)
+                is FolderItem -> set.addAll(d.apps)
+                else -> {}
             }
         }
-        trimDock()
-        saveAndSync()
-        rebuildDock()
+        return set
+    }
+
+    private fun isComponentInDock(component: String) =
+        model.dockItems.any { it is AppItem && it.component == component }
+
+    private fun moveToDock(component: String, targetIndex: Int = -1) {
+        if (component !in apps) return
+        val existing = model.dockItems.filterIsInstance<AppItem>().firstOrNull { it.component == component }
+        val item = existing ?: AppItem(model.newId(), component)
+        model.items.removeAll { it is AppItem && it.component == component }
+        moveItemToDock(item, targetIndex)
         dockScroll.post {
-            if (dockPageWidth > 0) dockScroll.smoothScrollTo(
-                (model.dock.indexOf(component) / model.config.dockColumns) * dockPageWidth, 0)
+            if (dockPageWidth > 0) {
+                val idx = model.dockItems.indexOf(item)
+                if (idx >= 0) dockScroll.smoothScrollTo((idx / model.config.dockColumns) * dockPageWidth, 0)
+            }
         }
     }
 
@@ -658,7 +679,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             folder.apps.remove(component)
             if (folder.apps.isEmpty()) model.items.remove(folder)
         }
-        for (i in model.dock.indices) if (model.dock[i] == component) model.dock[i] = ""
+        for (i in model.dockItems.indices) {
+            val d = model.dockItems[i]
+            if (d is AppItem && d.component == component) model.dockItems[i] = null
+        }
         trimDock()
     }
 
@@ -685,9 +709,9 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     }
 
     private fun moveFromDock(component: String) {
-        val idx = model.dock.indexOf(component)
+        val idx = model.dockItems.indexOfFirst { it is AppItem && it.component == component }
         if (idx < 0) return
-        model.dock[idx] = ""
+        model.dockItems[idx] = null
         trimDock()
         model.hidden.remove(component)
         if (component in apps) {
@@ -725,14 +749,16 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 if (isDestroyed) return@post
                 unmaskedIcons.clear()
                 apps = list.associateBy { it.component }
-                for (f in model.dockFolders) f.apps.retainAll(apps.keys)
-                model.dockFolders.removeAll { it.apps.isEmpty() }
-                for (i in model.dock.indices) {
-                    val entry = model.dock[i]
-                    if (entry.startsWith("folder:")) {
-                        if (model.dockFolder(entry) == null) model.dock[i] = ""
-                    } else if (entry.isNotEmpty() && entry !in apps) {
-                        model.dock[i] = ""
+                for (i in model.dockItems.indices) {
+                    val d = model.dockItems[i]
+                    when (d) {
+                        is AppItem -> if (d.component !in apps) model.dockItems[i] = null
+                        is FolderItem -> {
+                            d.apps.retainAll(apps.keys)
+                            if (d.apps.isEmpty()) model.dockItems[i] = null
+                        }
+                        is ShortcutItem -> if (shortcuts.find(d.pkg, d.shortcutId) == null) model.dockItems[i] = null
+                        null -> {}
                     }
                 }
                 trimDock()
@@ -754,15 +780,16 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 val (w, h) = workspace.contentSizeDp()
                 val pagesBefore = model.config.pagesX
                 // Hidden apps are left out, so syncApps removes them from pages and folders.
+                val dockSet = dockComponents()
                 if (model.config.newAppLocation == "drawer") {
                     val placed = model.items.filterIsInstance<AppItem>().map { it.component }.toSet() +
-                        model.folders().flatMap { it.apps } + model.dock
+                        model.folders().flatMap { it.apps } + dockSet
                     list.asSequence().map { it.component }
                         .filter { it !in placed && it !in model.hidden }
                         .forEach { model.drawerOnly += it }
                 }
                 model.syncApps(list.map { it.component }.filter {
-                    it !in model.hidden && it !in model.dock && it !in model.drawerOnly
+                    it !in model.hidden && it !in dockSet && it !in model.drawerOnly
                 }, w, h)
                 if (model.config.pagesX > pagesBefore) {
                     toast("Added pages to fit all apps")
@@ -986,6 +1013,12 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         is FolderItem -> AppIconView(this).apply {
             setOnClickListener { Panels.openFolder(this@LauncherActivity, tag as FolderItem) }
         }
+        is ShortcutItem -> AppIconView(this).apply {
+            setOnClickListener {
+                val s = tag as ShortcutItem
+                startShortcut(s.pkg, s.shortcutId, it)
+            }
+        }
         is WidgetItem -> createWidgetView(item)
     }
 
@@ -1002,6 +1035,11 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         when (item) {
             is AppItem -> { icon.icon = iconFor(item.component); icon.label = labelFor(item.component) }
             is FolderItem -> { bindFolderIcon(item, icon); icon.label = item.title }
+            is ShortcutItem -> {
+                val info = shortcuts.find(item.pkg, item.shortcutId)
+                icon.icon = info?.let { shortcuts.icon(it) }
+                icon.label = info?.let { shortcuts.label(it) } ?: item.label
+            }
             else -> {}
         }
     }
@@ -1127,13 +1165,11 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     override fun onDockDrop(item: HomeItem, rawX: Float, rawY: Float): Boolean {
         stopDockEdge()
         if (!overDock(rawX, rawY)) return false
+        if (item !is GridItem || item.cellsCovered > 1) return false
         dragSourceFolder = null
         dragSourceDrawer = null
-        when (item) {
-            is AppItem -> moveToDock(item.component, dockIndexAt(rawX))
-            is FolderItem -> moveFolderToDock(item, dockIndexAt(rawX))
-            else -> return false
-        }
+        if (item is AppItem) moveToDock(item.component, dockIndexAt(rawX))
+        else moveItemToDock(item, dockIndexAt(rawX))
         return true
     }
 
@@ -1150,7 +1186,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         anchor.post {
             val pm = PopupMenu(Palette.menuContext(this), anchor)
             val locked = model.config.layoutLocked
-            if (!locked) pm.menu.add(0, 1, 0, "Add widget")
+            if (!locked) {
+                pm.menu.add(0, 1, 0, "Add widget")
+                pm.menu.add(0, 8, 0, "Add shortcut")
+            }
             pm.menu.add(0, 2, 1, "Wallpaper")
             pm.menu.add(0, 3, 2, "Home screen settings")
             val c = model.config
@@ -1165,6 +1204,17 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             pm.setOnMenuItemClickListener {
                 when (it.itemId) {
                     1 -> Panels.pickWidget(this)
+                    8 -> Dialogs.pickApp(this, "Shortcut from") { comp ->
+                        val pkg = ComponentName.unflattenFromString(comp)?.packageName ?: return@pickApp
+                        Dialogs.pickShortcut(this, pkg) { id ->
+                            val info = shortcuts.find(pkg, id) ?: return@pickShortcut
+                            val item = ShortcutItem(model.newId(), pkg, id, shortcuts.label(info))
+                            model.items += item
+                            val (w, h) = workspace.contentSizeDp()
+                            model.placeItems(listOf(item), w, h, workspace.curX, workspace.curY)
+                            saveAndSync()
+                        }
+                    }
                     2 -> try {
                         startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Wallpaper"))
                     } catch (_: ActivityNotFoundException) { toast("No wallpaper picker") }
@@ -1198,6 +1248,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                     m.add(0, M_FRONT, 2, "Bring to front"); m.add(0, M_BACK, 3, "Send to back")
                     m.add(0, M_UNGROUP, 4, "Ungroup")
                 }
+            }
+            is ShortcutItem -> {
+                if (isLayoutLocked()) { toast("Layout is locked"); return }
+                m.add(0, M_REMOVE, 0, "Remove")
             }
             is WidgetItem -> {
                 val unlocked = !isLayoutLocked()
@@ -1279,10 +1333,17 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 widgetHost.startAppWidgetConfigureActivityForResult(this, (item as WidgetItem).appWidgetId, 0, REQ_RECONFIGURE, null)
             } catch (e: Exception) { toast("Can't open widget settings") }
             M_REMOVE -> {
-                val w = item as WidgetItem
-                model.items.remove(w)
-                if (!w.needsRestore) widgetHost.deleteAppWidgetId(w.appWidgetId)
-                saveAndSync()
+                if (item is WidgetItem) {
+                    model.items.remove(item)
+                    if (!item.needsRestore) widgetHost.deleteAppWidgetId(item.appWidgetId)
+                    saveAndSync()
+                } else {
+                    model.items.remove(item)
+                    val idx = model.dockItems.indexOf(item as? GridItem)
+                    if (idx >= 0) { model.dockItems[idx] = null; trimDock() }
+                    saveAndSync()
+                    rebuildDock()
+                }
             }
         }
     }
@@ -1319,11 +1380,14 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     private fun ungroup(folder: FolderItem) {
         model.items.remove(folder)
+        val idx = model.dockItems.indexOf(folder)
+        if (idx >= 0) { model.dockItems[idx] = null; trimDock() }
         val apps = folder.apps.map { AppItem(model.newId(), it) }
         model.items += apps
         val (w, h) = workspace.contentSizeDp()
         model.placeItems(apps, w, h, workspace.curX, workspace.curY)
         saveAndSync()
+        if (idx >= 0) rebuildDock()
     }
 
     // ================================================================= widgets
@@ -1381,6 +1445,12 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             main.post { restoreNextWidget() }
             return
         }
+        if (pendingDockSlot >= 0) {
+            model.dockWidgets += DockWidget(model.newId(), id, info.provider.flattenToString(), pendingDockSlot, pendingDockSlots)
+            pendingDockSlot = -1; pendingPlacement = null
+            saveAndSync(); rebuildDock()
+            return
+        }
         val d = resources.displayMetrics.density
         val (pw, ph) = workspace.contentSizeDp()
         val item = WidgetItem(model.newId(), id, info.provider.flattenToString())
@@ -1406,7 +1476,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     private fun abortPendingWidget() {
         if (pendingWidgetId != -1) widgetHost.deleteAppWidgetId(pendingWidgetId)
-        pendingWidgetId = -1; pendingWidgetInfo = null; pendingPlacement = null
+        pendingWidgetId = -1; pendingWidgetInfo = null; pendingPlacement = null; pendingDockSlot = -1
         if (pendingRestoreId != -1L) {
             // Declined/cancelled: keep the placeholder (tap it to retry), go on with the others.
             skippedRestores += pendingRestoreId
@@ -1433,6 +1503,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     private fun cleanupOrphanWidgets() {
         val known = model.widgets().mapTo(HashSet()) { it.appWidgetId }
+        model.dockWidgets.mapTo(known) { it.appWidgetId }
         for (id in widgetHost.appWidgetIds) {
             if (id !in known && id != pendingWidgetId) widgetHost.deleteAppWidgetId(id)
         }
@@ -1596,7 +1667,9 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         return ok
     }
 
-    fun externalDragMove(rawX: Float, rawY: Float) = workspace.externalDragMove(rawX, rawY)
+    private var lastDragX = 0f
+    private var lastDragY = 0f
+    fun externalDragMove(rawX: Float, rawY: Float) { lastDragX = rawX; lastDragY = rawY; workspace.externalDragMove(rawX, rawY) }
     fun externalDragEnd(cancelled: Boolean) = workspace.externalDragEnd(cancelled)
 
     override fun onExternalDrop(item: HomeItem, intoFolder: FolderItem?, cancelled: Boolean) {
@@ -1619,24 +1692,12 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             return
         }
 
-        if (item is FolderItem && dockSource != null) {
+        if (item is GridItem && dockSource != null) {
             if (cancelled) return
-            val idx = model.dock.indexOf(dockSource)
-            if (idx >= 0) model.dock[idx] = ""
-            model.dockFolders.removeAll { it.id == item.id }
+            val idx = model.dockItems.indexOf(dockSource)
+            if (idx >= 0) model.dockItems[idx] = null
             trimDock()
-            model.bringToFront(item); model.items += item
-            saveAndSync()
-            rebuildDock()
-            return
-        }
-
-        if (item is AppItem && dockSource != null) {
-            if (cancelled) return
-            val idx = model.dock.indexOf(dockSource)
-            if (idx >= 0) model.dock[idx] = ""
-            trimDock()
-            if (intoFolder != null) intoFolder.apps += dockSource
+            if (item is AppItem && intoFolder != null) intoFolder.apps += item.component
             else { model.bringToFront(item); model.items += item }
             saveAndSync()
             rebuildDock()
@@ -1656,6 +1717,20 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             saveAndSync()
         } else if (item is WidgetItem && widgetInfo != null) {
             if (cancelled) return
+            if (overDock(lastDragX, lastDragY)) {
+                val d = resources.displayMetrics.density
+                val slotDp = dockPageWidth.toFloat() / model.config.dockColumns / d
+                val slots = Math.ceil((widgetInfo.minWidth / d / slotDp - 0.1).toDouble()).toInt()
+                    .coerceIn(1, model.config.dockColumns)
+                val idx = dockIndexAt(lastDragX)
+                val pageStart = idx / model.config.dockColumns * model.config.dockColumns
+                val slot = min(idx, pageStart + model.config.dockColumns - slots)
+                if (model.dockWidgets.any { slot < it.slot + it.slots && it.slot < slot + slots }) {
+                    toast("Another widget is already there"); return
+                }
+                if (!model.config.dockEnabled) { model.config.dockEnabled = true; updateHomeChrome() }
+                pendingDockSlot = slot; pendingDockSlots = slots
+            } else pendingDockSlot = -1
             pendingPlacement = item
             addWidget(widgetInfo)
         }
@@ -1689,7 +1764,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         m.add(2, M_EDIT, o++, "Edit icon & name…")
         m.add(2, M_INFO, o++, "App info")
         if (unlocked) {
-            m.add(2, M_DOCK, o++, if (component in model.dock) "Move to home" else "Move to dock")
+            m.add(2, M_DOCK, o++, if (isComponentInDock(component)) "Move to home" else "Move to dock")
             m.add(2, M_DRAWER, o++, if (component in model.drawerOnly || component in model.hidden) "Move to home" else "Move to app drawer")
             m.add(2, M_HIDE, o++, if (component in model.hidden) "Unhide app" else "Hide app")
         }
@@ -1704,7 +1779,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 M_INFO -> openAppInfo(component)
                 M_UNINSTALL -> uninstall(component)
                 M_EDIT -> Dialogs.editApp(this, component)
-                M_DOCK -> if (component in model.dock) moveFromDock(component) else moveToDock(component)
+                M_DOCK -> if (isComponentInDock(component)) moveFromDock(component) else moveToDock(component)
                 M_DRAWER -> if (component in model.drawerOnly || component in model.hidden) moveToHome(component) else moveToDrawer(component)
                 M_HIDE -> {
                     if (component in model.hidden) setHidden(model.hidden - component)
@@ -1788,14 +1863,19 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         model.hidden += newHidden
 
         if (added.isNotEmpty()) {
-            model.dock.removeAll(added)
+            for (i in model.dockItems.indices) {
+                val d = model.dockItems[i]
+                if (d is AppItem && d.component in added) model.dockItems[i] = null
+            }
+            trimDock()
             model.items.removeAll { it is AppItem && it.component in added }
             for (f in model.folders()) {
                 f.apps.removeAll { it in added }
                 if (f.apps.isEmpty()) model.items.remove(f)
             }
         }
-        val back = removed.filter { it in apps && it !in model.dock && it !in model.drawerOnly }.map { AppItem(model.newId(), it) }
+        val dockSet = dockComponents()
+        val back = removed.filter { it in apps && it !in dockSet && it !in model.drawerOnly }.map { AppItem(model.newId(), it) }
         if (back.isNotEmpty()) {
             model.items += back
             val (w, h) = workspace.contentSizeDp()
@@ -1907,6 +1987,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         // the rest become placeholders that are re-created (bound again) after the restart.
         val ownIds = widgetHost.appWidgetIds.toHashSet()
         for (w in imported.widgets()) if (w.appWidgetId !in ownIds) w.appWidgetId = WidgetItem.NO_WIDGET_ID
+        for (w in imported.dockWidgets) if (w.appWidgetId !in ownIds) w.appWidgetId = WidgetItem.NO_WIDGET_ID
         // Scale widgets to this screen (backups store them as page fractions) and re-fit
         // grid-fixed ones to the imported grid. Legacy dp geometry is clamped to the page.
         val cfg = imported.config
@@ -1949,6 +2030,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     fun renameFolder(folder: FolderItem, name: String) {
         folder.title = name.ifBlank { "Folder" }
         saveAndSync()
+        if (folder in model.dockItems) rebuildDock()
     }
 
     /** Re-opens the icon & name editor for an app component or a folder key. */

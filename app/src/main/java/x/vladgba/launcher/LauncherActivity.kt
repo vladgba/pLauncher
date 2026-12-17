@@ -217,6 +217,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         if (savedInstanceState == null) workspace.snapTo(model.config.homeX, model.config.homeY, animate = false)
         reloadApps()
         launcherApps.registerCallback(packageCallback, main)
+        // Started fresh by an app asking to pin a shortcut (onNewIntent only covers a running launcher).
+        if (savedInstanceState == null && LauncherApps.ACTION_CONFIRM_PIN_SHORTCUT == intent.action) {
+            main.post { handlePinShortcutIntent(intent) }
+        }
     }
 
     /** Low memory: drop caches that re-create themselves on the next bind/query. */
@@ -301,6 +305,28 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         }
     }
 
+    private fun handlePinShortcutIntent(intent: Intent) {
+        val req = try { launcherApps.getPinItemRequest(intent) } catch (e: Exception) { null }
+        if (req == null) { toast("Can't add the shortcut: pLauncher must be the default home app"); return }
+        if (!req.isValid) { toast("This shortcut request has expired. Try adding it again"); return }
+        if (req.requestType != LauncherApps.PinItemRequest.REQUEST_TYPE_SHORTCUT) return
+        val info = req.shortcutInfo ?: return
+        val label = shortcuts.label(info)
+        android.app.AlertDialog.Builder(Palette.ui(this), Palette.dialogTheme)
+            .setTitle(label)
+            .setMessage("Add \"$label\" to home screen?")
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (!req.accept()) { toast("Android refused to add the shortcut"); return@setPositiveButton }
+                val item = ShortcutItem(model.newId(), info.`package`, info.id, label)
+                model.items += item
+                val (w, h) = workspace.contentSizeDp()
+                model.placeItems(listOf(item), w, h, workspace.curX, workspace.curY)
+                saveAndSync()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
     /**
      * Home key → default page.
      * Android pauses the activity before delivering this intent, so "already on home"
@@ -310,6 +336,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
      */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (LauncherApps.ACTION_CONFIRM_PIN_SHORTCUT == intent.action) {
+            handlePinShortcutIntent(intent)
+            return
+        }
         if (Intent.ACTION_MAIN != intent.action) return
         val alreadyOnHome = hasFocus &&
                 (intent.flags and Intent.FLAG_ACTIVITY_BROUGHT_TO_FRONT) == 0
@@ -424,14 +454,15 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 var moved = false
                 val icon = createItemView(item).also { v ->
                     v.tag = item
+                    v.isHapticFeedbackEnabled = false
                     bindItemView(item, v)
                 }
                 icon.setOnLongClickListener {
+                    if (model.config.hapticFeedback) icon.context.launcherHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                     val started = if (lastRawX == 0f) false else startDockItemDrag(item, lastRawX, lastRawY)
                     if (!started) {
                         onItemLongPressReleased(item, icon)
                     } else {
-                        icon.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         icon.isPressed = false
                         icon.alpha = 0.35f
                         dragging = true
@@ -515,14 +546,14 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             hv
         } catch (e: Exception) {
             TextView(this).apply {
-                text = "Widget unavailable"
+                text = getString(R.string.i18n_widget_unavailable)
                 setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 12f
             }
         }
         v.setOnLongClickListener {
-            if (isLayoutLocked()) { toast("Layout is locked"); return@setOnLongClickListener true }
+            if (isLayoutLocked()) { toast(getString(R.string.i18n_layout_is_locked)); return@setOnLongClickListener true }
             val pm = PopupMenu(Palette.menuContext(this), v)
-            pm.menu.add(0, 1, 0, "Remove from dock")
+            pm.menu.add(0, 1, 0, getString(R.string.extra_remove_from_dock))
             pm.setOnMenuItemClickListener {
                 model.dockWidgets.remove(dw)
                 if (dw.appWidgetId != WidgetItem.NO_WIDGET_ID) widgetHost.deleteAppWidgetId(dw.appWidgetId)
@@ -757,7 +788,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                             d.apps.retainAll(apps.keys)
                             if (d.apps.isEmpty()) model.dockItems[i] = null
                         }
-                        is ShortcutItem -> if (shortcuts.find(d.pkg, d.shortcutId) == null) model.dockItems[i] = null
+                        is ShortcutItem -> if (!isDrawerShortcut(d) && shortcuts.find(d.pkg, d.shortcutId) == null) model.dockItems[i] = null
                         null -> {}
                     }
                 }
@@ -812,7 +843,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         try {
             startActivity(intent, opts)
         } catch (e: Exception) {
-            toast("Can't open app")
+            toast(getString(R.string.i18n_can_t_open_app))
         }
     }
 
@@ -902,7 +933,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             startActivityForResult(i, REQ_ICON_IMAGE)
         } catch (e: ActivityNotFoundException) {
             pendingIconComponent = null
-            toast("No image picker available")
+            toast(getString(R.string.i18n_no_image_picker_available))
         }
     }
 
@@ -966,11 +997,11 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             setTextColor(Color.WHITE)
             setOnClickListener { onClick() }
         }
-        bar.addView(button("Cancel") { closeCropScreen(); reopenEditor(component) },
+        bar.addView(button(getString(R.string.i18n_cancel)) { closeCropScreen(); reopenEditor(component) },
             LinearLayout.LayoutParams(0, -1, 1f))
         bar.addView(button("Rotate") { crop.bitmap?.let { crop.bitmap = rotate(it, 90) } },
             LinearLayout.LayoutParams(0, -1, 1f))
-        bar.addView(button("Done") {
+        bar.addView(button(getString(R.string.i18n_done)) {
             val b = crop.bitmap
             val r = crop.cropRect()
             closeCropScreen()
@@ -1008,6 +1039,9 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     // ================================================================= views for items
 
+    private fun isDrawerShortcut(item: ShortcutItem) =
+        item.pkg == packageName && item.shortcutId == "plauncher:app_drawer"
+
     override fun createItemView(item: HomeItem): View = when (item) {
         is AppItem -> AppIconView(this).apply { setOnClickListener { launch(item.component, it) } }
         is FolderItem -> AppIconView(this).apply {
@@ -1016,7 +1050,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         is ShortcutItem -> AppIconView(this).apply {
             setOnClickListener {
                 val s = tag as ShortcutItem
-                startShortcut(s.pkg, s.shortcutId, it)
+                if (isDrawerShortcut(s)) openAppDrawer() else startShortcut(s.pkg, s.shortcutId, it)
             }
         }
         is WidgetItem -> createWidgetView(item)
@@ -1036,9 +1070,14 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             is AppItem -> { icon.icon = iconFor(item.component); icon.label = labelFor(item.component) }
             is FolderItem -> { bindFolderIcon(item, icon); icon.label = item.title }
             is ShortcutItem -> {
-                val info = shortcuts.find(item.pkg, item.shortcutId)
-                icon.icon = info?.let { shortcuts.icon(it) }
-                icon.label = info?.let { shortcuts.label(it) } ?: item.label
+                if (isDrawerShortcut(item)) {
+                    icon.icon = getDrawable(R.drawable.ic_app_drawer_button)
+                    icon.label = getString(R.string.i18n_app_drawer)
+                } else {
+                    val info = shortcuts.find(item.pkg, item.shortcutId)
+                    icon.icon = info?.let { shortcuts.icon(it) }
+                    icon.label = info?.let { shortcuts.label(it) } ?: item.label
+                }
             }
             else -> {}
         }
@@ -1062,7 +1101,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     }
 
     private fun unavailableView(item: WidgetItem) = TextView(this).apply {
-        text = "Widget unavailable\nTap to retry · long-press to remove"
+        text = getString(R.string.extra_widget_unavailable_tap_to_retry_long_press_to_remove)
         setTextColor(Color.WHITE)
         gravity = Gravity.CENTER
         setBackgroundColor(0x44000000)
@@ -1150,7 +1189,62 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     override fun onPageChanged(px: Int, py: Int) {
         val c = model.config
+        indicator.exists = c::navExists
         indicator.update(c.pagesX, c.pagesY, px, py, c.homeX, c.homeY)
+        indicator.requestLayout()
+    }
+
+    /** Asks from which neighbouring page this page should be replaced by a new hidden page. */
+    private fun chooseHiddenPageSource() {
+        val c = model.config
+        val tx = workspace.curX; val ty = workspace.curY
+        val sources = ArrayList<Pair<Int, Int>>()
+        for (dy in -1..1) for (dx in -1..1) {
+            if ((dx != 0 || dy != 0) && c.navExists(tx + dx, ty + dy)) sources += Pair(tx + dx, ty + dy)
+        }
+        if (sources.isEmpty()) { toast(getString(R.string.extra_this_page_has_no_neighbouring_pages)); return }
+        val labels = sources.map { "Coming from page (${it.first + 1}, ${it.second + 1})" }.toTypedArray()
+        android.app.AlertDialog.Builder(Palette.menuContext(this))
+            .setTitle(getString(R.string.extra_show_a_hidden_page_when_arriving_here))
+            .setItems(labels) { _, i ->
+                val (sx, sy) = sources[i]
+                if (model.addHiddenPage(sy * 1000 + sx, ty * 1000 + tx)) {
+                    saveAndSync()
+                    toast("Hidden page added. Swipe here from page (${sx + 1}, ${sy + 1}) to open it")
+                } else toast(getString(R.string.extra_not_possible_rule_exists_or_no_room_for_a_page))
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun confirmRemoveHiddenPage(key: Int) {
+        if (key !in model.config.hiddenPages) return
+        val count = model.itemsOn(key % 1000, key / 1000).size
+        val message = if (count == 0) getString(R.string.remove_hidden_page_confirm)
+            else resources.getQuantityString(R.plurals.remove_hidden_page_items_confirm, count, count)
+        android.app.AlertDialog.Builder(Palette.menuContext(this))
+            .setTitle(R.string.extra_remove_this_hidden_page)
+            .setMessage(message)
+            .setPositiveButton(R.string.extra_remove) { _, _ ->
+                if (key !in model.config.hiddenPages) return@setPositiveButton
+                val items = model.itemsOn(key % 1000, key / 1000)
+                for (item in items) {
+                    if (item is WidgetItem && item.appWidgetId != WidgetItem.NO_WIDGET_ID) {
+                        widgetHost.deleteAppWidgetId(item.appWidgetId)
+                    }
+                }
+                model.items.removeAll(items.toSet())
+                model.removeHiddenPage(key)
+                workspace.snapTo(model.config.homeX, model.config.homeY, animate = false)
+                saveAndSync()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    override fun onPagesEdited() {
+        save()
+        onPageChanged(workspace.curX, workspace.curY)
     }
 
     override fun onItemDropped(item: HomeItem, intoFolder: FolderItem?) {
@@ -1187,22 +1281,35 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             val pm = PopupMenu(Palette.menuContext(this), anchor)
             val locked = model.config.layoutLocked
             if (!locked) {
-                pm.menu.add(0, 1, 0, "Add widget")
-                pm.menu.add(0, 8, 0, "Add shortcut")
+                pm.menu.add(0, 1, 0, getString(R.string.i18n_add_widget))
+                pm.menu.add(0, 8, 0, getString(R.string.extra_add_shortcut))
+                pm.menu.add(0, 13, 0, getString(R.string.add_drawer_shortcut))
             }
-            pm.menu.add(0, 2, 1, "Wallpaper")
-            pm.menu.add(0, 3, 2, "Home screen settings")
+            pm.menu.add(0, 2, 1, getString(R.string.i18n_wallpaper))
+            pm.menu.add(0, 3, 2, getString(R.string.i18n_home_screen_settings))
             val c = model.config
             if (workspace.curX == c.homeX && workspace.curY == c.homeY) {
-                pm.menu.add(0, 4, 3, "Default page ✓").isEnabled = false
+                pm.menu.add(0, 4, 3, getString(R.string.extra_default_page)).isEnabled = false
             } else {
-                pm.menu.add(0, 4, 3, "Set as default page")
+                pm.menu.add(0, 4, 3, getString(R.string.i18n_set_as_default_page))
             }
-            pm.menu.add(0, 5, 4, if (locked) "Unlock layout" else "Lock layout")
-            pm.menu.add(0, 6, 5, "About pLauncher")
-            pm.menu.add(0, 7, 6, "App drawer")
+            pm.menu.add(0, 5, 4, if (locked) getString(R.string.i18n_unlock_layout) else getString(R.string.i18n_lock_layout))
+            pm.menu.add(0, 6, 5, getString(R.string.i18n_about_plauncher))
+            pm.menu.add(0, 7, 6, getString(R.string.i18n_app_drawer))
+            if (!locked && model.canRemovePage(workspace.curX, workspace.curY)) pm.menu.add(0, 9, 7, getString(R.string.extra_remove_this_page))
+            val here = workspace.curY * 1000 + workspace.curX
+            if (!locked && !c.isHidden(here)) pm.menu.add(0, 10, 8, getString(R.string.extra_add_hidden_page))
+            if (!locked && c.isHidden(here)) pm.menu.add(0, 11, 8, getString(R.string.extra_remove_this_hidden_page))
+            if (c.isHidden(here)) pm.menu.add(0, 12, 8, getString(R.string.extra_hidden_page)).isEnabled = false
             pm.setOnMenuItemClickListener {
                 when (it.itemId) {
+                    13 -> {
+                        val item = ShortcutItem(model.newId(), packageName, "plauncher:app_drawer", getString(R.string.i18n_app_drawer))
+                        model.items += item
+                        val (w, h) = workspace.contentSizeDp()
+                        model.placeItems(listOf(item), w, h, workspace.curX, workspace.curY)
+                        saveAndSync()
+                    }
                     1 -> Panels.pickWidget(this)
                     8 -> Dialogs.pickApp(this, "Shortcut from") { comp ->
                         val pkg = ComponentName.unflattenFromString(comp)?.packageName ?: return@pickApp
@@ -1216,16 +1323,22 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                         }
                     }
                     2 -> try {
-                        startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), "Wallpaper"))
-                    } catch (_: ActivityNotFoundException) { toast("No wallpaper picker") }
+                        startActivity(Intent.createChooser(Intent(Intent.ACTION_SET_WALLPAPER), getString(R.string.i18n_wallpaper)))
+                    } catch (_: ActivityNotFoundException) { toast(getString(R.string.i18n_no_wallpaper_picker)) }
                     3 -> Dialogs.settings(this, model.config) { applySettings() }
                     4 -> setDefaultPage(workspace.curX, workspace.curY)
+                    9 -> {
+                        model.removePage(workspace.curX, workspace.curY)
+                        saveAndSync()
+                    }
+                    10 -> chooseHiddenPageSource()
+                    11 -> confirmRemoveHiddenPage(here)
                     6 -> showPAbout(PAboutInfo(repo = "pLauncher"))
                     7 -> openAppDrawer()
                     5 -> {
                         model.config.layoutLocked = !model.config.layoutLocked
                         save()
-                        toast(if (model.config.layoutLocked) "Layout locked" else "Layout unlocked")
+                        toast(if (model.config.layoutLocked) getString(R.string.i18n_layout_locked) else getString(R.string.i18n_layout_unlocked))
                     }
                 }
                 true
@@ -1242,32 +1355,32 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         when (item) {
             is AppItem -> {}
             is FolderItem -> {
-                m.add(0, M_OPEN, 0, "Open"); m.add(0, M_RENAME, 1, "Edit icon & name…")
+                m.add(0, M_OPEN, 0, getString(R.string.extra_open)); m.add(0, M_RENAME, 1, getString(R.string.i18n_edit_icon_name_100))
                 if (!isLayoutLocked()) {
                     addIconSizeMenu(m, item, 2)
-                    m.add(0, M_FRONT, 2, "Bring to front"); m.add(0, M_BACK, 3, "Send to back")
-                    m.add(0, M_UNGROUP, 4, "Ungroup")
+                    m.add(0, M_FRONT, 2, getString(R.string.i18n_bring_to_front)); m.add(0, M_BACK, 3, getString(R.string.i18n_send_to_back))
+                    m.add(0, M_UNGROUP, 4, getString(R.string.extra_ungroup))
                 }
             }
             is ShortcutItem -> {
-                if (isLayoutLocked()) { toast("Layout is locked"); return }
-                m.add(0, M_REMOVE, 0, "Remove")
+                if (isLayoutLocked()) { toast(getString(R.string.i18n_layout_is_locked)); return }
+                m.add(0, M_REMOVE, 0, getString(R.string.extra_remove))
             }
             is WidgetItem -> {
                 val unlocked = !isLayoutLocked()
                 if (unlocked) {
-                    m.add(0, M_RESIZE, 0, "Resize / move")
-                    m.add(0, M_SIZE, 1, "Set exact size…")
-                    m.add(0, M_SNAP, 1, "Fix to grid").apply { isCheckable = true; isChecked = item.snap }
-                    m.add(0, M_REMOVE_PADDING, 1, "Remove padding").apply {
+                    m.add(0, M_RESIZE, 0, getString(R.string.extra_resize_move))
+                    m.add(0, M_SIZE, 1, getString(R.string.extra_set_exact_size))
+                    m.add(0, M_SNAP, 1, getString(R.string.extra_fix_to_grid)).apply { isCheckable = true; isChecked = item.snap }
+                    m.add(0, M_REMOVE_PADDING, 1, getString(R.string.extra_remove_padding)).apply {
                         isCheckable = true; isChecked = item.removePadding
                     }
-                    m.add(0, M_FRONT, 2, "Bring to front"); m.add(0, M_BACK, 3, "Send to back")
+                    m.add(0, M_FRONT, 2, getString(R.string.i18n_bring_to_front)); m.add(0, M_BACK, 3, getString(R.string.i18n_send_to_back))
                 }
                 val info = widgetManager.getAppWidgetInfo(item.appWidgetId)
-                if (info?.configure != null) m.add(0, M_RECONFIGURE, 4, "Widget settings")
-                if (unlocked) m.add(0, M_REMOVE, 5, "Remove")
-                if (m.size() == 0) { toast("Layout is locked"); return }
+                if (info?.configure != null) m.add(0, M_RECONFIGURE, 4, getString(R.string.extra_widget_settings))
+                if (unlocked) m.add(0, M_REMOVE, 5, getString(R.string.extra_remove))
+                if (m.size() == 0) { toast(getString(R.string.i18n_layout_is_locked)); return }
             }
         }
         pm.setOnMenuItemClickListener {
@@ -1364,7 +1477,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     /** [folder] null → create a new folder in the app's cell. */
     private fun moveToFolder(app: AppItem, folder: FolderItem?) {
         if (folder == null) {
-            Dialogs.rename(this, "Folder", title = "New folder") { name ->
+            Dialogs.rename(this, getString(R.string.i18n_folder), title = getString(R.string.extra_new_folder)) { name ->
                 val f = FolderItem(model.newId(), name, mutableListOf(app.component))
                 f.pageX = app.pageX; f.pageY = app.pageY; f.cellX = app.cellX; f.cellY = app.cellY; f.z = app.z
                 model.items.remove(app)
@@ -1620,6 +1733,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     fun pageContentSizeDp() = workspace.contentSizeDp()
 
     fun showPanel(panel: DragSourcePanel) {
+        panel.hapticFeedback = model.config.hapticFeedback
         openPanel?.cancel()
         val prev = panel.onClosed
         panel.onClosed = { prev(); if (openPanel === panel) openPanel = null }
@@ -1629,7 +1743,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     /** Long-press-drag of an app out of an open folder panel. */
     fun startFolderAppDrag(folder: FolderItem, component: String, rawX: Float, rawY: Float): Boolean {
-        if (isLayoutLocked()) { toast("Layout is locked"); return false }
+        if (isLayoutLocked()) { toast(getString(R.string.i18n_layout_is_locked)); return false }
         val page = workspace.currentPage ?: return false
         val item = AppItem(model.newId(), component)
         val v = createItemView(item)
@@ -1642,7 +1756,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     }
 
     fun startDrawerAppDrag(component: String, rawX: Float, rawY: Float): Boolean {
-        if (isLayoutLocked()) { toast("Layout is locked"); return false }
+        if (isLayoutLocked()) { toast(getString(R.string.i18n_layout_is_locked)); return false }
         val page = workspace.currentPage ?: return false
         val item = AppItem(model.newId(), component)
         val view = createItemView(item)
@@ -1756,19 +1870,19 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         if (homeItem != null) {
             if (unlocked) {
                 addIconSizeMenu(m, homeItem, o++, group = 2)
-                m.add(2, M_FRONT, o++, "Bring to front"); m.add(2, M_BACK, o++, "Send to back")
-                m.add(2, M_FOLDER, o++, "Move to folder…")
+                m.add(2, M_FRONT, o++, getString(R.string.i18n_bring_to_front)); m.add(2, M_BACK, o++, getString(R.string.i18n_send_to_back))
+                m.add(2, M_FOLDER, o++, getString(R.string.i18n_move_to_folder_104))
             }
-            m.add(2, M_GESTURES, o++, "Swipe gestures…")
+            m.add(2, M_GESTURES, o++, getString(R.string.i18n_swipe_gestures))
         }
-        m.add(2, M_EDIT, o++, "Edit icon & name…")
-        m.add(2, M_INFO, o++, "App info")
+        m.add(2, M_EDIT, o++, getString(R.string.i18n_edit_icon_name_100))
+        m.add(2, M_INFO, o++, getString(R.string.i18n_app_info))
         if (unlocked) {
-            m.add(2, M_DOCK, o++, if (isComponentInDock(component)) "Move to home" else "Move to dock")
-            m.add(2, M_DRAWER, o++, if (component in model.drawerOnly || component in model.hidden) "Move to home" else "Move to app drawer")
-            m.add(2, M_HIDE, o++, if (component in model.hidden) "Unhide app" else "Hide app")
+            m.add(2, M_DOCK, o++, if (isComponentInDock(component)) getString(R.string.i18n_move_to_home) else getString(R.string.i18n_move_to_dock))
+            m.add(2, M_DRAWER, o++, if (component in model.drawerOnly || component in model.hidden) getString(R.string.i18n_move_to_home) else getString(R.string.i18n_move_to_app_drawer))
+            m.add(2, M_HIDE, o++, if (component in model.hidden) getString(R.string.i18n_unhide_app) else getString(R.string.i18n_hide_app))
         }
-        m.add(2, M_UNINSTALL, o, "Uninstall")
+        m.add(2, M_UNINSTALL, o, getString(R.string.i18n_uninstall))
         pm.setOnMenuItemClickListener { mi ->
             if (mi.hasSubMenu()) return@setOnMenuItemClickListener false // let it open
             val id = mi.itemId
@@ -1799,7 +1913,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             val l = IntArray(2); v.getLocationOnScreen(l); Rect(l[0], l[1], l[0] + v.width, l[1] + v.height)
         }
         val opts = from?.let { ActivityOptions.makeScaleUpAnimation(it, 0, 0, it.width, it.height).toBundle() }
-        if (!shortcuts.start(pkg, id, bounds, opts)) toast("Can't open shortcut")
+        if (!shortcuts.start(pkg, id, bounds, opts)) toast(getString(R.string.i18n_can_t_open_shortcut))
     }
 
     // ================================================================= icon gestures
@@ -1832,7 +1946,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     /** Human-readable description of a gesture spec. */
     fun describeGesture(spec: String?): String {
-        if (spec == null) return "Nothing"
+        if (spec == null) return getString(R.string.i18n_nothing)
         val arg = spec.substringAfter(':')
         return when (spec.substringBefore(':')) {
             "app" -> "Open " + labelFor(arg)
@@ -1842,8 +1956,8 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 val app = apps.values.firstOrNull { it.packageName == pkg }?.label ?: pkg
                 if (sc != null) "$app: ${shortcuts.label(sc)}" else "$app shortcut (unavailable)"
             }
-            "sys" -> HomeAction.of(arg).label
-            else -> "Nothing"
+            "sys" -> HomeAction.of(arg).displayLabel(this)
+            else -> getString(R.string.i18n_nothing)
         }
     }
 
@@ -1896,7 +2010,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         try {
             @Suppress("DEPRECATION")
             startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkg")))
-        } catch (e: Exception) { toast("Can't uninstall") }
+        } catch (e: Exception) { toast(getString(R.string.i18n_can_t_uninstall)) }
     }
 
     fun save() {
@@ -1916,7 +2030,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         try {
             @Suppress("DEPRECATION")
             startActivityForResult(i, REQ_EXPORT)
-        } catch (e: ActivityNotFoundException) { toast("No file picker available") }
+        } catch (e: ActivityNotFoundException) { toast(getString(R.string.i18n_no_file_picker_available)) }
     }
 
     fun importSettings() {
@@ -1925,7 +2039,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         try {
             @Suppress("DEPRECATION")
             startActivityForResult(i, REQ_IMPORT)
-        } catch (e: ActivityNotFoundException) { toast("No file picker available") }
+        } catch (e: ActivityNotFoundException) { toast(getString(R.string.i18n_no_file_picker_available)) }
     }
 
     private fun writeBackup(uri: Uri) {
@@ -1950,7 +2064,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     private fun confirmImport(uri: Uri) {
         android.app.AlertDialog.Builder(Palette.ui(this), Palette.dialogTheme)
-            .setTitle("Import settings?")
+            .setTitle(getString(R.string.i18n_import_settings_109))
             .setMessage("This replaces the current layout, settings, hidden apps and custom icons. " +
                     "Widgets are re-added in their places: Android may ask to allow each one " +
                     "(tick \"Always allow\" to skip the rest), and some widgets need setting up again.")
@@ -2008,7 +2122,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             spec.startsWith("file:") && !File(customIconDir, spec.removePrefix("file:")).exists()
         }
         store.save(imported)
-        toast("Settings imported")
+        toast(getString(R.string.i18n_settings_imported))
         recreate() // reload everything from the saved file
     }
 
@@ -2028,7 +2142,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     }
 
     fun renameFolder(folder: FolderItem, name: String) {
-        folder.title = name.ifBlank { "Folder" }
+        folder.title = name.ifBlank { getString(R.string.i18n_folder) }
         saveAndSync()
         if (folder in model.dockItems) rebuildDock()
     }

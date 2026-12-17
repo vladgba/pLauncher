@@ -175,6 +175,8 @@ class ResizeFrame(
 class PageIndicator(context: Context) : View(context) {
     var pagesX = 1; var pagesY = 1
     var curX = 0; var curY = 0
+    /** Which matrix cells have a page; null = all. */
+    var exists: ((Int, Int) -> Boolean)? = null
     var homeX = 0; var homeY = 0
     var style = "dots"
         set(value) { field = value; requestLayout(); invalidate() }
@@ -201,11 +203,29 @@ class PageIndicator(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun pageCount(): Int {
+        val e = exists ?: return pagesX * pagesY
+        var n = 0
+        for (y in 0 until pagesY) for (x in 0 until pagesX) if (e(x, y)) n++
+        return n.coerceAtLeast(1)
+    }
+
+    private fun pageNumber(): Int {
+        val e = exists ?: return curY * pagesX + curX + 1
+        var n = 0
+        for (y in 0 until pagesY) for (x in 0 until pagesX) {
+            if (!e(x, y)) continue
+            n++
+            if (x == curX && y == curY) return n
+        }
+        return n.coerceAtLeast(1)
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (style == "hidden") { setMeasuredDimension(0, 0); return }
         if (style == "numbers") {
             numberPaint.textSize = context.dp((sizeDp + 7).toFloat())
-            val total = pagesX * pagesY
+            val total = pageCount()
             setMeasuredDimension((numberPaint.measureText("$total / $total") + context.dp(12f)).roundToInt(),
                 (numberPaint.textSize * 1.6f).roundToInt())
             return
@@ -217,16 +237,17 @@ class PageIndicator(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (style == "hidden" || pagesX * pagesY <= 1) return
+        if (style == "hidden" || pageCount() <= 1) return
         if (style == "numbers") {
             numberPaint.textSize = context.dp((sizeDp + 7).toFloat())
             numberPaint.color = Palette.dotOn
-            canvas.drawText("${curY * pagesX + curX + 1} / ${pagesX * pagesY}",
+            canvas.drawText("${pageNumber()} / ${pageCount()}",
                 width / 2f, height / 2f - (numberPaint.ascent() + numberPaint.descent()) / 2f, numberPaint)
             return
         }
         on.color = Palette.dotOn; ring.color = Palette.dotOn; off.color = Palette.dotOff
         for (y in 0 until pagesY) for (x in 0 until pagesX) {
+            if (exists?.invoke(x, y) == false) continue
             val cx = gap + x * (dot + gap) + dot / 2
             val cy = gap + y * (dot + gap) + dot / 2
             canvas.drawCircle(cx, cy, dot / 2, if (x == curX && y == curY) on else off)

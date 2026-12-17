@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.view.HapticFeedbackConstants
+import x.vladgba.launcher.launcherHapticFeedback
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -16,6 +17,7 @@ import x.vladgba.launcher.model.AppItem
 import x.vladgba.launcher.model.FolderItem
 import x.vladgba.launcher.model.GridItem
 import x.vladgba.launcher.model.HomeItem
+import x.vladgba.launcher.model.LauncherConfig
 import x.vladgba.launcher.model.WidgetItem
 import x.vladgba.launcher.model.WorkspaceModel
 import kotlin.math.abs
@@ -53,6 +55,8 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         fun onDockDrop(item: HomeItem, rawX: Float, rawY: Float): Boolean
         fun isDockHover(rawX: Float, rawY: Float): Boolean
         fun onPageChanged(px: Int, py: Int)
+        /** Pages were added by dragging to an edge: save the layout. */
+        fun onPagesEdited()
         /** Does this app have a swipe action for [dir] (up/right/down/left)? */
         fun hasIconGesture(item: AppItem, dir: String): Boolean
         /** Layout locked → long-press opens the menu right away instead of starting a drag. */
@@ -74,6 +78,11 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
 
     var curX = 0; private set
     var curY = 0; private set
+    /** Cell the view is scrolled to. Differs from [curX]/[curY] while a hidden page stands in for a neighbour. */
+    private var posX = 0
+    private var posY = 0
+    private val layoutCell = HashMap<Int, Int>()
+    private var relayoutPending = false
 
     /** Content insets (status/nav bars + indicator) applied as page padding. */
     private val insets = Rect()
@@ -82,7 +91,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
     var locked = false
 
     // ---------------------------------------------------------------- touch state
-    private enum class Mode { IDLE, SWIPE_H, SWIPE_V, DRAG, BLOCKED, ICON_SWIPE, MENU }
+    private enum class Mode { IDLE, SWIPE_H, SWIPE_V, SWIPE_D, SWIPE_F, DRAG, BLOCKED, ICON_SWIPE, MENU }
 
     private var mode = Mode.IDLE
     private val vc = ViewConfiguration.get(context)
@@ -129,14 +138,11 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
     fun pageAt(px: Int, py: Int): PageView? = pages[key(px, py)]
     val currentPage: PageView? get() = pageAt(curX, curY)
 
-    /** Brings views in line with the model (creates / reuses / removes views, rebuilds pages). */
-    fun sync() {
-        if (mode == Mode.DRAG) { pendingSync = true; return }
+    /** Creates / removes page views to match the page matrix (also safe during a drag). */
+    private fun syncPages() {
         val c = model.config
-
-        // Pages: recreate when matrix or grid size changed.
         val wanted = HashSet<Int>()
-        for (py in 0 until c.pagesY) for (px in 0 until c.pagesX) wanted += key(px, py)
+        for (py in 0 until c.pagesY) for (px in 0 until c.pagesX) if (c.pageExists(px, py)) wanted += key(px, py)
         val stale = pages.keys.filter { it !in wanted }
         for (k in stale) {
             val p = pages.remove(k)!!
@@ -149,7 +155,47 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             pages[k] = p
             addView(p)
         }
+        relayout()
+    }
 
+    /**
+     * Decides where each page is drawn: the current page at the scrolled-to cell; a hidden page
+     * with a redirect from the current page in the cell it replaces (hiding the page it shadows);
+     * other hidden pages nowhere.
+     */
+    private fun relayout() {
+        relayoutPending = false
+        val c = model.config
+        val curKey = key(curX, curY)
+        val cell = HashMap<Int, Int?>()
+        val prio = HashMap<Int, Int>()
+        val best = HashMap<Int, Int>()
+        for (k in pages.keys) {
+            var target: Int? = k
+            var pr = 1
+            if (k == curKey) { target = key(posX, posY); pr = 3 }
+            else if (c.isHidden(k)) {
+                val r = c.redirects.firstOrNull { it[0] == curKey && it[2] == k }
+                target = r?.get(1); pr = if (r != null) 2 else 0
+            }
+            cell[k] = target; prio[k] = pr
+            if (target != null && pr > (best[target] ?: 0)) best[target] = pr
+        }
+        layoutCell.clear()
+        for ((k, p) in pages) {
+            val t = cell[k]
+            layoutCell[k] = t ?: k
+            val visible = t != null && best[t] == prio[k]
+            p.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        }
+        requestLayout()
+    }
+
+    /** Brings views in line with the model (creates / reuses / removes views, rebuilds pages). */
+    fun sync() {
+        if (mode == Mode.DRAG) { pendingSync = true; return }
+        val c = model.config
+        syncPages()
         // Items
         val ids = model.items.mapTo(HashSet()) { it.id }
         val gone = itemViews.keys.filter { it !in ids }
@@ -166,8 +212,9 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         }
         for (p in pages.values) { p.updateOrder(); p.requestLayout() }
 
-        if (curX >= c.pagesX || curY >= c.pagesY) {
-            snapTo(curX.coerceAtMost(c.pagesX - 1), curY.coerceAtMost(c.pagesY - 1), animate = false)
+        if (!c.pageExists(curX, curY)) {
+            val t = if (c.pageExists(c.homeX, c.homeY)) Pair(c.homeX, c.homeY) else c.firstPage() ?: Pair(0, 0)
+            snapTo(t.first, t.second, animate = false)
         } else {
             callbacks.onPageChanged(curX, curY)
         }
@@ -208,25 +255,34 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         val w = r - l
         val h = b - t
-        for (p in pages.values) p.layout(p.pageX * w, p.pageY * h, (p.pageX + 1) * w, (p.pageY + 1) * h)
+        for (p in pages.values) {
+            val cell = layoutCell[key(p.pageX, p.pageY)] ?: key(p.pageX, p.pageY)
+            val cx = cell % 1000; val cy = cell / 1000
+            p.layout(cx * w, cy * h, (cx + 1) * w, (cy + 1) * h)
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         scroller.forceFinished(true)
-        scrollTo(curX * w, curY * h)
+        scrollTo(posX * w, posY * h)
     }
 
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             scrollTo(scroller.currX, scroller.currY)
             postInvalidateOnAnimation()
-        } else if (pageLayers && mode != Mode.SWIPE_H && mode != Mode.SWIPE_V) {
+        } else if (relayoutPending && mode != Mode.DRAG) {
+            relayout()
+        } else if (pageLayers && mode != Mode.SWIPE_H && mode != Mode.SWIPE_V && mode != Mode.SWIPE_D && mode != Mode.SWIPE_F) {
             setPageLayers(false)
         }
     }
 
     private var pageLayers = false
+    /** Target page of a diagonal swipe. */
+    private var diagX = 0
+    private var diagY = 0
 
     /**
      * While pages move, draw each one from a cached GPU texture instead of replaying every icon
@@ -242,14 +298,43 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
     /** True when the given page is fully shown and not moving. */
     fun isSettledOn(px: Int, py: Int): Boolean =
         curX == px && curY == py && scroller.isFinished && mode != Mode.DRAG &&
-                scrollX == px * width && scrollY == py * height
+                scrollX == posX * width && scrollY == posY * height
 
+    /** Goes to the page whose own cell is ([px], [py]) (a jump: no redirects are applied). */
     fun snapTo(px: Int, py: Int, animate: Boolean = true) {
         val c = model.config
-        curX = px.coerceIn(0, c.pagesX - 1)
-        curY = py.coerceIn(0, c.pagesY - 1)
-        val tx = curX * width
-        val ty = curY * height
+        val tx0 = px.coerceIn(0, c.pagesX - 1)
+        val ty0 = py.coerceIn(0, c.pagesY - 1)
+        if (c.pageExists(tx0, ty0)) { curX = tx0; curY = ty0; posX = tx0; posY = ty0 }
+        relayout()
+        scrollToPos(animate)
+        callbacks.onPageChanged(posX, posY)
+    }
+
+    /**
+     * Swipe navigation to the neighbouring cell ([tx], [ty]): a redirect from the current page
+     * lands on its hidden page, otherwise on the page in that cell (if swipable).
+     */
+    private fun navigateTo(tx: Int, ty: Int) {
+        val c = model.config
+        val tCell = key(tx, ty)
+        if (tCell != key(posX, posY)) {
+            val curKey = key(curX, curY)
+            val actual = c.redirects.firstOrNull { it[0] == curKey && it[1] == tCell }?.get(2)
+                ?: if (c.navExists(tx, ty)) tCell else null
+            if (actual != null) {
+                curX = actual % 1000; curY = actual / 1000
+                posX = tx; posY = ty
+                relayoutPending = true // re-lay out once the slide has finished
+            }
+        }
+        scrollToPos(true)
+        callbacks.onPageChanged(posX, posY)
+    }
+
+    private fun scrollToPos(animate: Boolean) {
+        val tx = posX * width
+        val ty = posY * height
         scroller.forceFinished(true)
         if (animate && width > 0) {
             val dist = hypot((tx - scrollX).toFloat(), (ty - scrollY).toFloat())
@@ -259,14 +344,14 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             postInvalidateOnAnimation()
         } else {
             scrollTo(tx, ty)
+            if (relayoutPending) relayout()
         }
-        callbacks.onPageChanged(curX, curY)
     }
 
     private fun finishScrollNow() {
         if (!scroller.isFinished) {
             scroller.abortAnimation()
-            scrollTo(curX * width, curY * height)
+            scrollTo(posX * width, posY * height)
         }
     }
 
@@ -303,7 +388,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             }
             MotionEvent.ACTION_POINTER_DOWN -> removeCallbacks(longPress)
         }
-        return mode == Mode.SWIPE_H || mode == Mode.SWIPE_V || mode == Mode.DRAG ||
+        return mode == Mode.SWIPE_H || mode == Mode.SWIPE_V || mode == Mode.SWIPE_D || mode == Mode.SWIPE_F || mode == Mode.DRAG ||
                 mode == Mode.ICON_SWIPE || mode == Mode.MENU
     }
 
@@ -315,14 +400,20 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             MotionEvent.ACTION_DOWN -> if (ev.downTime != downTime) handleDown(ev)
             MotionEvent.ACTION_MOVE -> when (mode) {
                 Mode.IDLE -> checkStartSwipe(ev)
-                Mode.SWIPE_H -> scrollTo(resist(startScrollX - (ev.x - downX), (model.config.pagesX - 1) * width), scrollY)
-                Mode.SWIPE_V -> scrollTo(scrollX, resist(startScrollY - (ev.y - downY), (model.config.pagesY - 1) * height))
+                Mode.SWIPE_H -> scrollTo(resistRange(startScrollX - (ev.x - downX), lowH() * width, highH() * width), scrollY)
+                Mode.SWIPE_F -> scrollTo(
+                    resistRange(startScrollX - (ev.x - downX), 0, (model.config.pagesX - 1) * width),
+                    resistRange(startScrollY - (ev.y - downY), 0, (model.config.pagesY - 1) * height))
+                Mode.SWIPE_D -> scrollTo(
+                    resistRange(startScrollX - (ev.x - downX), minOf(posX, diagX) * width, maxOf(posX, diagX) * width),
+                    resistRange(startScrollY - (ev.y - downY), minOf(posY, diagY) * height, maxOf(posY, diagY) * height))
+                Mode.SWIPE_V -> scrollTo(scrollX, resistRange(startScrollY - (ev.y - downY), lowV() * height, highV() * height))
                 Mode.DRAG -> moveDrag(ev.rawX, ev.rawY)
                 Mode.ICON_SWIPE -> nudgeIcon(ev)
                 Mode.BLOCKED, Mode.MENU -> {}
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> when (mode) {
-                Mode.SWIPE_H, Mode.SWIPE_V -> { settle(); endGesture() }
+                Mode.SWIPE_H, Mode.SWIPE_V, Mode.SWIPE_D, Mode.SWIPE_F -> { settle(); endGesture() }
                 Mode.ICON_SWIPE -> finishIconSwipe(ev, ev.actionMasked == MotionEvent.ACTION_UP)
                 Mode.DRAG -> drop()
                 else -> endGesture()
@@ -345,7 +436,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
 
     /** Starts a page swipe once the finger passes touch slop, unless a widget wants to scroll. */
     private fun checkStartSwipe(ev: MotionEvent): Boolean {
-        if (mode != Mode.IDLE) return mode == Mode.SWIPE_H || mode == Mode.SWIPE_V ||
+        if (mode != Mode.IDLE) return mode == Mode.SWIPE_H || mode == Mode.SWIPE_V || mode == Mode.SWIPE_D || mode == Mode.SWIPE_F ||
                 mode == Mode.ICON_SWIPE || mode == Mode.MENU
         val dx = ev.x - downX
         val dy = ev.y - downY
@@ -373,7 +464,22 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             mode = Mode.BLOCKED
             return false
         }
-        mode = if (horizontal) Mode.SWIPE_H else Mode.SWIPE_V
+        if (model.config.freeScroll) {
+            mode = Mode.SWIPE_F
+            setPageLayers(true)
+            downX = ev.x; downY = ev.y
+            startScrollX = scrollX; startScrollY = scrollY
+            parent?.requestDisallowInterceptTouchEvent(true)
+            return true
+        }
+        val ax = abs(dx); val ay = abs(dy)
+        val tx = posX + if (dx < 0) 1 else -1
+        val ty = posY + if (dy < 0) 1 else -1
+        mode = if (model.config.diagonalSwipe && minOf(ax, ay) > 0.8f * maxOf(ax, ay) &&
+            navAt(tx, ty)) {
+            diagX = tx; diagY = ty
+            Mode.SWIPE_D
+        } else if (horizontal) Mode.SWIPE_H else Mode.SWIPE_V
         setPageLayers(true)
         downX = ev.x; downY = ev.y
         startScrollX = scrollX; startScrollY = scrollY
@@ -399,6 +505,24 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
     }
 
     /** Rubber-band past the first/last page. */
+    /** Page range reachable by swiping from the current page: only neighbours that exist. */
+    /** A cell you can swipe to from the current page (a page, or a hidden page's redirect). */
+    private fun navAt(x: Int, y: Int): Boolean {
+        val c = model.config
+        val curKey = key(curX, curY)
+        return c.navExists(x, y) || c.redirects.any { it[0] == curKey && it[1] == key(x, y) }
+    }
+    private fun lowH() = if (navAt(posX - 1, posY)) posX - 1 else posX
+    private fun highH() = if (navAt(posX + 1, posY)) posX + 1 else posX
+    private fun lowV() = if (navAt(posX, posY - 1)) posY - 1 else posY
+    private fun highV() = if (navAt(posX, posY + 1)) posY + 1 else posY
+
+    private fun resistRange(pos: Float, lo: Int, hi: Int): Int = when {
+        pos < lo -> (lo + (pos - lo) / 3).roundToInt()
+        pos > hi -> (hi + (pos - hi) / 3).roundToInt()
+        else -> pos.roundToInt()
+    }
+
     private fun resist(pos: Float, max: Int): Int = when {
         pos < 0 -> (pos / 3).roundToInt()
         pos > max -> (max + (pos - max) / 3).roundToInt()
@@ -408,18 +532,46 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
     private fun settle() {
         val vt = velocity ?: return
         vt.computeCurrentVelocity(1000)
-        if (mode == Mode.SWIPE_H) {
-            val offset = scrollX - curX * width
-            var t = curX
+        if (mode == Mode.SWIPE_F) {
+            // Where the finger would coast to, then the nearest page you can stand on.
+            val projX = scrollX - vt.xVelocity * 0.18f
+            val projY = scrollY - vt.yVelocity * 0.18f
+            val c = model.config
+            var bestX = posX; var bestY = posY
+            var bestD = Float.MAX_VALUE
+            for (y in 0 until c.pagesY) for (x in 0 until c.pagesX) {
+                if (!navAt(x, y) && !(x == posX && y == posY)) continue
+                val ddx = projX - x * width; val ddy = projY - y * height
+                val d = ddx * ddx + ddy * ddy
+                if (d < bestD) { bestD = d; bestX = x; bestY = y }
+            }
+            if (abs(bestX - posX) <= 1 && abs(bestY - posY) <= 1) navigateTo(bestX, bestY)
+            else if (c.navExists(bestX, bestY)) {
+                curX = bestX; curY = bestY; posX = bestX; posY = bestY
+                relayout()
+                scrollToPos(true)
+                callbacks.onPageChanged(posX, posY)
+            } else navigateTo(posX, posY)
+        } else if (mode == Mode.SWIPE_D) {
+            val sx = if (diagX > posX) 1 else -1
+            val sy = if (diagY > posY) 1 else -1
+            val progress = ((scrollX - posX * width) * sx / width.toFloat() +
+                (scrollY - posY * height) * sy / height.toFloat()) / 2f
+            val v = (vt.xVelocity * -sx + vt.yVelocity * -sy) // positive = towards the target
+            if (v > flingVelocity || (progress > 0.3f && v >= -flingVelocity)) navigateTo(diagX, diagY)
+            else navigateTo(posX, posY)
+        } else if (mode == Mode.SWIPE_H) {
+            val offset = scrollX - posX * width
+            var t = posX
             if (vt.xVelocity < -flingVelocity || (offset > width / 3 && vt.xVelocity <= flingVelocity)) t++
             else if (vt.xVelocity > flingVelocity || (offset < -width / 3 && vt.xVelocity >= -flingVelocity)) t--
-            snapTo(t, curY)
+            navigateTo(t, posY)
         } else {
-            val offset = scrollY - curY * height
-            var t = curY
+            val offset = scrollY - posY * height
+            var t = posY
             if (vt.yVelocity < -flingVelocity || (offset > height / 4 && vt.yVelocity <= flingVelocity)) t++
             else if (vt.yVelocity > flingVelocity || (offset < -height / 4 && vt.yVelocity >= -flingVelocity)) t--
-            snapTo(curX, t)
+            navigateTo(posX, t)
         }
     }
 
@@ -439,7 +591,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
 
     private fun onLongPress() {
         if (mode != Mode.IDLE || locked) return
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        if (model.config.hapticFeedback) context.launcherHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         val item = pressedItem
         if (item == null) {
             mode = Mode.BLOCKED
@@ -517,10 +669,10 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         val edge = context.dp(28f)
         val c = model.config
         val dir = when {
-            x < edge && curX > 0 -> 1
-            x > dragLayer.width - edge && curX < c.pagesX - 1 -> 2
-            y < insets.top + edge && curY > 0 -> 3
-            y > dragLayer.height - insets.bottom - edge && curY < c.pagesY - 1 -> 4
+            x < edge && (posX > 0 || c.pagesX < LauncherConfig.MAX_PAGES) -> 1
+            x > dragLayer.width - edge && (posX < c.pagesX - 1 || c.pagesX < LauncherConfig.MAX_PAGES) -> 2
+            y < insets.top + edge && (posY > 0 || c.pagesY < LauncherConfig.MAX_PAGES) -> 3
+            y > dragLayer.height - insets.bottom - edge && (posY < c.pagesY - 1 || c.pagesY < LauncherConfig.MAX_PAGES) -> 4
             else -> 0
         }
         if (dir != edgeDir) {
@@ -530,12 +682,63 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         }
     }
 
+    /** Makes the page next to the current one exist (creating it on a hold at the edge). */
+    private fun ensurePage(px: Int, py: Int): Boolean {
+        val c = model.config
+        if (c.pageExists(px, py)) return true
+        if ((px < 0 && c.pagesX >= LauncherConfig.MAX_PAGES) || (py < 0 && c.pagesY >= LauncherConfig.MAX_PAGES)) return false
+        if (px < 0 || py < 0) {
+            // Grow to the left / top: all pages shift by one; keep their views with them.
+            val moving = itemViews.entries.filter { it.value.parent is PageView }
+            for (e in moving) (e.value.parent as ViewGroup).removeView(e.value)
+            if (px < 0) { model.insertColumnLeft(); curX++; posX++ }
+            if (py < 0) { model.insertRowTop(); curY++; posY++ }
+            for (p in pages.values) { p.removeAllViews(); removeView(p) }
+            pages.clear()
+            syncPages()
+            for (e in moving) {
+                val item = model.items.firstOrNull { it.id == e.key } ?: continue
+                pageAt(item.pageX, item.pageY)?.addView(e.value)
+            }
+            for (p in pages.values) p.updateOrder()
+            relayout()
+            scrollTo(posX * width, posY * height)
+            val tx = (if (px < 0) 0 else px)
+            val ty = (if (py < 0) 0 else py)
+            c.holes.remove(ty * 1000 + tx)
+            syncPages()
+            callbacks.onPagesEdited()
+            return true
+        }
+        if (px >= LauncherConfig.MAX_PAGES || py >= LauncherConfig.MAX_PAGES) return false
+        if (px >= c.pagesX) {
+            val old = c.pagesX
+            c.pagesX = px + 1
+            for (x in old until c.pagesX) for (y in 0 until c.pagesY) c.holes += y * 1000 + x
+        }
+        if (py >= c.pagesY) {
+            val old = c.pagesY
+            c.pagesY = py + 1
+            for (y in old until c.pagesY) for (x in 0 until c.pagesX) c.holes += y * 1000 + x
+        }
+        c.holes.remove(py * 1000 + px)
+        syncPages()
+        callbacks.onPagesEdited()
+        return true
+    }
+
     private fun flipFromEdge() {
         when (edgeDir) {
-            1 -> snapTo(curX - 1, curY)
-            2 -> snapTo(curX + 1, curY)
-            3 -> snapTo(curX, curY - 1)
-            4 -> snapTo(curX, curY + 1)
+            1 -> ensurePage(posX - 1, posY)
+            2 -> ensurePage(posX + 1, posY)
+            3 -> ensurePage(posX, posY - 1)
+            4 -> ensurePage(posX, posY + 1)
+        }
+        when (edgeDir) {
+            1 -> navigateTo(posX - 1, posY)
+            2 -> navigateTo(posX + 1, posY)
+            3 -> navigateTo(posX, posY - 1)
+            4 -> navigateTo(posX, posY + 1)
             else -> return
         }
         edgeDir = 0 // must leave and re-enter the edge (or keep holding → re-armed on next move)
@@ -701,7 +904,6 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         swipeView = null
         endGesture()
         if (fire) {
-            performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             callbacks.onIconGesture(item!!, dir, v!!)
         }
     }

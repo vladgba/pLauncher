@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.view.HapticFeedbackConstants
+import x.vladgba.launcher.launcherHapticFeedback
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -37,6 +38,7 @@ class DragSourcePanel(context: Context, val card: View) : FrameLayout(context) {
     var onDragMove: (Float, Float) -> Unit = { _, _ -> }
     var onDragEnd: (cancelled: Boolean) -> Unit = {}
     var onClosed: () -> Unit = {}
+    var hapticFeedback = true
 
     private val slop = ViewConfiguration.get(context).scaledTouchSlop
     private var downX = 0f
@@ -53,7 +55,7 @@ class DragSourcePanel(context: Context, val card: View) : FrameLayout(context) {
         val c = candidate ?: return@Runnable
         longPressed = true
         c.isPressed = false
-        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        if (hapticFeedback) context.launcherHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         c.animate().scaleX(1.08f).scaleY(1.08f).setDuration(120).start()
     }
 

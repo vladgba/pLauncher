@@ -25,6 +25,14 @@ enum class HomeAction(val key: String, val label: String) {
     NOTIFICATIONS("notifications", "Expand notifications"),
     QUICK_SETTINGS("quick_settings", "Expand quick settings");
 
+    fun displayLabel(context: Context): String = when (this) {
+        NONE -> context.getString(R.string.i18n_nothing)
+        DRAWER -> context.getString(R.string.i18n_open_app_drawer)
+        LOCK -> context.getString(R.string.i18n_lock_screen)
+        NOTIFICATIONS -> context.getString(R.string.i18n_expand_notifications)
+        QUICK_SETTINGS -> context.getString(R.string.i18n_expand_quick_settings)
+    }
+
     companion object {
         fun of(key: String?) = entries.firstOrNull { it.key == key } ?: NONE
     }
@@ -109,7 +117,7 @@ object HomeActions {
             add("Device admin")
         }
         AlertDialog.Builder(x.vladgba.launcher.ui.Palette.ui(a), x.vladgba.launcher.ui.Palette.dialogTheme)
-            .setTitle("Allow pLauncher to lock the screen")
+            .setTitle(a.getString(R.string.allow_screen_lock))
             .setItems(options.toTypedArray()) { _, i ->
                 if (options[i].startsWith("Accessibility")) openAccessibilitySettings(a) else requestAdmin(a)
             }
@@ -119,7 +127,7 @@ object HomeActions {
 
     private fun askToEnableAccessibility(a: Activity) {
         AlertDialog.Builder(x.vladgba.launcher.ui.Palette.ui(a), x.vladgba.launcher.ui.Palette.dialogTheme)
-            .setTitle("Enable pLauncher accessibility")
+            .setTitle(a.getString(R.string.enable_accessibility))
             .setMessage("Opening the notification shade or quick settings needs the pLauncher accessibility service. " +
                     "It only performs these system actions and does not read screen content.")
             .setPositiveButton("Open settings") { _, _ -> openAccessibilitySettings(a) }

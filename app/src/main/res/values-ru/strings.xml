@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_label">Действия pLauncher</string>
+    <string name="accessibility_description">Позволяет pLauncher блокировать экран и открывать уведомления или быстрые настройки при нажатии кнопки «Домой». Содержимое экрана не считывается.</string>
+    <string name="device_admin_label">Блокировка экрана pLauncher</string>
+    <string name="device_admin_description">Позволяет pLauncher блокировать экран при нажатии кнопки «Домой» на главной странице.</string>
+    <string name="search_hint">Поиск приложений</string>
+    <string name="search_no_results">Приложения не найдены</string>
+    <string name="search_widget_bar_label">Строка поиска pLauncher</string>
+    <string name="search_widget_bar_description">Поиск установленных приложений</string>
+    <string name="search_widget_button_label">Поиск pLauncher</string>
+    <string name="search_widget_button_description">Кнопка открытия поиска приложений</string>
+</resources>

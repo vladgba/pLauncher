@@ -54,9 +54,9 @@ object Panels {
             isVerticalScrollBarEnabled = true
             addView(grid)
         }
-        val search = EditText(a).apply { hint = "Search apps"; setSingleLine(true) }
-        val hidden = CheckBox(a).apply { text = "Show hidden apps" }
-        val widgetsBtn = android.widget.Button(a).apply { text = "Widgets" }
+        val search = EditText(a).apply { hint = a.getString(R.string.i18n_search_apps); setSingleLine(true) }
+        val hidden = CheckBox(a).apply { text = a.getString(R.string.i18n_show_hidden_apps) }
+        val widgetsBtn = android.widget.Button(a).apply { text = a.getString(R.string.i18n_widgets) }
         val contents = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
@@ -194,7 +194,7 @@ object Panels {
         val list = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(a).apply { addView(list); isVerticalScrollBarEnabled = false }
         val title = TextView(a).apply {
-            text = "Loading widgets…"
+            text = a.getString(R.string.i18n_loading_widgets)
             setTextColor(Palette.cardTextDim); textSize = 13f
             setPadding(a.dpi(20f), a.dpi(16f), a.dpi(20f), a.dpi(8f))
         }
@@ -212,7 +212,7 @@ object Panels {
         val panel = DragSourcePanel(a, card)
         var closed = false
         panel.onClosed = { closed = true; io.shutdownNow(); main.removeCallbacksAndMessages(null) }
-        panel.onItemMenu = { a.toast("Drag it onto the home screen") }
+        panel.onItemMenu = { a.toast(a.getString(R.string.drag_to_home)) }
         panel.onDragStart = { v, rx, ry ->
             val box = v as PreviewBox
             a.startWidgetDrag(box.tag as AppWidgetProviderInfo, box.snapshot(), rx, ry)
@@ -284,8 +284,8 @@ object Panels {
                 // ---- 2. build rows a few per frame
                 main.post {
                     if (closed) return@post
-                    if (rows.isEmpty()) { title.text = "No widgets installed"; return@post }
-                    title.text = "Long-press a widget and drag it onto the home screen"
+                    if (rows.isEmpty()) { title.text = a.getString(R.string.i18n_no_widgets_installed); return@post }
+                    title.text = a.getString(R.string.i18n_long_press_a_widget_and_drag_it_onto_the_home_screen)
                     var i = 0
                     var lastApp: String? = null
                     fun addChunk() {
@@ -302,7 +302,7 @@ object Panels {
                             }
                             val box = PreviewBox(a, (r.w * d).roundToInt(), (r.h * d).roundToInt())
                             box.tag = r.info
-                            box.setOnClickListener { a.toast("Long-press and drag to place") }
+                            box.setOnClickListener { a.toast(a.getString(R.string.long_press_to_place)) }
                             val item = LinearLayout(a).apply {
                                 orientation = LinearLayout.VERTICAL
                                 setPadding(a.dpi(20f), a.dpi(6f), a.dpi(20f), a.dpi(10f))

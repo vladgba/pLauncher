@@ -90,7 +90,7 @@ class LauncherWidgetHostView(context: Context) : AppWidgetHostView(context) {
     override fun getErrorView(): View {
         failed = true
         return TextView(context).apply {
-            text = "Widget didn't load\nTap to retry"
+            text = context.getString(R.string.extra_widget_didn_t_load_tap_to_retry)
             gravity = Gravity.CENTER
             textSize = 13f
             setTextColor(0xFFFFFFFF.toInt())

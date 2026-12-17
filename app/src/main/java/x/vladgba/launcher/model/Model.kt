@@ -129,7 +129,18 @@ class LauncherConfig {
     var rows = 6           // icon grid, vertical cells
     var pagesX = 3         // page matrix width  (left/right swipe)
     var pagesY = 2         // page matrix height (up/down swipe)
+    /** Cells of the page matrix that have no page (key = py * 1000 + px). Empty = full rectangle. */
+    val holes = HashSet<Int>()
+    fun pageExists(px: Int, py: Int) = px in 0 until pagesX && py in 0 until pagesY && (py * 1000 + px) !in holes
+    /** Hidden pages exist but can't be swiped to; a redirect shows one in place of a neighbour page. */
+    val hiddenPages = HashSet<Int>()
+    /** Redirects: arriving from page [0] at cell [1] shows hidden page [2] (all keys = py * 1000 + px). */
+    val redirects = ArrayList<IntArray>()
+    fun isHidden(key: Int) = key in hiddenPages
+    /** A page you can reach by plain swiping. */
+    fun navExists(px: Int, py: Int) = pageExists(px, py) && (py * 1000 + px) !in hiddenPages
     var showLabels = true
+    var hapticFeedback = true
     var labelShadow = true
     var labelShadowStrength = 4 // 1..5
     var iconScale = 100    // percent
@@ -144,6 +155,8 @@ class LauncherConfig {
     var dockPages = 3         // minimum number of swipeable dock pages
     var dockHeight = 72       // dp
     var newAppLocation = "home" // home | drawer
+    var newAppPageX = 0 // 1-based column of the page that gets new apps; 0 = default page
+    var newAppPageY = 0 // 1-based row; 0 = default page
     var homeX = 0          // default page: where Home returns to
     var folderColumns = 4  // folder popup grid
     var folderRows = 4     // rows visible before the folder scrolls
@@ -152,6 +165,8 @@ class LauncherConfig {
     var homeAction = "none" // Home pressed on the default page: none | lock | notifications | quick_settings
     var homeY = 0
     var iconShape = "system" // original icon or a launcher mask
+    var freeScroll = false // pages scroll as one big canvas, snapping to a page on release
+    var diagonalSwipe = false // swipe diagonally to the page that touches only by a corner
     var snapNewWidgets = false // widgets added from the picker start fixed to the grid
     var searchBar = "top"      // app search overlay: bar at the top | bottom
     var searchMode = "big"     // app search overlay: big | compact
@@ -164,19 +179,21 @@ class LauncherConfig {
 
     fun toJson(): JSONObject = JSONObject()
         .put("columns", columns).put("rows", rows)
-        .put("pagesX", pagesX).put("pagesY", pagesY)
-        .put("showLabels", showLabels).put("labelShadow", labelShadow)
+        .put("pagesX", pagesX).put("pagesY", pagesY).put("holes", org.json.JSONArray(holes.sorted()))
+        .put("hiddenPages", org.json.JSONArray(hiddenPages.sorted()))
+        .put("redirects", org.json.JSONArray().apply { for (r in redirects) put(org.json.JSONArray(r.toList())) })
+        .put("showLabels", showLabels).put("labelShadow", labelShadow).put("hapticFeedback", hapticFeedback)
         .put("labelShadowStrength", labelShadowStrength).put("iconScale", iconScale)
         .put("labelSize", labelSize).put("labelPosition", labelPosition)
         .put("edgePadding", edgePadding).put("widgetCornerRadius", widgetCornerRadius)
         .put("indicatorStyle", indicatorStyle).put("indicatorSize", indicatorSize)
         .put("dockEnabled", dockEnabled).put("dockColumns", dockColumns)
         .put("dockPages", dockPages).put("dockHeight", dockHeight)
-        .put("newAppLocation", newAppLocation)
+        .put("newAppLocation", newAppLocation).put("newAppPageX", newAppPageX).put("newAppPageY", newAppPageY)
         .put("homeX", homeX).put("homeY", homeY)
         .put("folderColumns", folderColumns).put("folderRows", folderRows)
         .put("homeAction", homeAction).put("layoutLocked", layoutLocked).put("colorMode", colorMode)
-        .put("iconShape", iconShape).put("snapNewWidgets", snapNewWidgets)
+        .put("iconShape", iconShape).put("snapNewWidgets", snapNewWidgets).put("diagonalSwipe", diagonalSwipe).put("freeScroll", freeScroll)
         .put("searchBar", searchBar).put("searchMode", searchMode)
         .put("aggressiveMemory", aggressiveMemory)
         .put("iconCompression", iconCompression)
@@ -189,7 +206,19 @@ class LauncherConfig {
         rows = o.optInt("rows", rows).coerceIn(MIN_GRID, MAX_GRID)
         pagesX = o.optInt("pagesX", pagesX).coerceIn(1, MAX_PAGES)
         pagesY = o.optInt("pagesY", pagesY).coerceIn(1, MAX_PAGES)
+        holes.clear()
+        o.optJSONArray("holes")?.let { a -> for (i in 0 until a.length()) holes += a.optInt(i) }
+        holes.removeAll { it % 1000 >= pagesX || it / 1000 >= pagesY }
+        hiddenPages.clear(); redirects.clear()
+        o.optJSONArray("hiddenPages")?.let { a -> for (i in 0 until a.length()) hiddenPages += a.optInt(i) }
+        o.optJSONArray("redirects")?.let { a ->
+            for (i in 0 until a.length()) {
+                val r = a.optJSONArray(i) ?: continue
+                if (r.length() == 3) redirects += intArrayOf(r.optInt(0), r.optInt(1), r.optInt(2))
+            }
+        }
         showLabels = o.optBoolean("showLabels", showLabels)
+        hapticFeedback = o.optBoolean("hapticFeedback", hapticFeedback)
         labelShadow = o.optBoolean("labelShadow", labelShadow)
         labelShadowStrength = o.optInt("labelShadowStrength", labelShadowStrength).coerceIn(1, 5)
         iconScale = o.optInt("iconScale", iconScale).coerceIn(50, 150)
@@ -203,6 +232,8 @@ class LauncherConfig {
         dockColumns = o.optInt("dockColumns", dockColumns).coerceIn(3, 10)
         dockPages = o.optInt("dockPages", dockPages).coerceIn(1, MAX_PAGES)
         dockHeight = o.optInt("dockHeight", dockHeight).coerceIn(48, 160)
+        newAppPageX = o.optInt("newAppPageX", 0).coerceIn(0, MAX_PAGES)
+        newAppPageY = o.optInt("newAppPageY", 0).coerceIn(0, MAX_PAGES)
         newAppLocation = o.optString("newAppLocation", newAppLocation).takeIf { it in listOf("home", "drawer") } ?: "home"
         folderColumns = o.optInt("folderColumns", folderColumns).coerceIn(MIN_FOLDER_GRID, MAX_FOLDER_GRID)
         folderRows = o.optInt("folderRows", folderRows).coerceIn(MIN_FOLDER_GRID, MAX_FOLDER_GRID)
@@ -211,6 +242,8 @@ class LauncherConfig {
         colorMode = o.optString("colorMode", colorMode)
         iconShape = o.optString("iconShape", iconShape).takeIf { it in ICON_SHAPES } ?: "system"
         snapNewWidgets = o.optBoolean("snapNewWidgets", snapNewWidgets)
+        diagonalSwipe = o.optBoolean("diagonalSwipe", diagonalSwipe)
+        freeScroll = o.optBoolean("freeScroll", freeScroll)
         searchBar = o.optString("searchBar", searchBar).takeIf { it in SEARCH_BARS } ?: "top"
         searchMode = o.optString("searchMode", searchMode).takeIf { it in SEARCH_MODES } ?: "big"
         aggressiveMemory = o.optBoolean("aggressiveMemory", aggressiveMemory)
@@ -220,6 +253,13 @@ class LauncherConfig {
         softwareRendering = o.optBoolean("softwareRendering", softwareRendering)
         homeX = o.optInt("homeX", homeX).coerceIn(0, pagesX - 1)
         homeY = o.optInt("homeY", homeY).coerceIn(0, pagesY - 1)
+        if (!navExists(homeX, homeY)) firstPage()?.let { homeX = it.first; homeY = it.second }
+    }
+
+    /** First existing page, row by row (a layout always keeps at least one). */
+    fun firstPage(): Pair<Int, Int>? {
+        for (y in 0 until pagesY) for (x in 0 until pagesX) if (navExists(x, y)) return Pair(x, y)
+        return null
     }
 
     companion object {
@@ -275,6 +315,91 @@ class WorkspaceModel {
         } else {
             gestures.getOrPut(component) { HashMap() }[dir] = spec
         }
+    }
+
+    private fun shiftPageKeys(by: Int) {
+        val c = config
+        val h = c.hiddenPages.map { it + by }
+        c.hiddenPages.clear(); c.hiddenPages += h
+        for (r in c.redirects) { r[0] += by; r[1] += by; r[2] += by }
+    }
+
+    /** Adds a column of (empty) page slots on the left: every page moves one column right. */
+    fun insertColumnLeft() {
+        val c = config
+        c.pagesX++
+        val old = c.holes.map { it + 1 }
+        c.holes.clear(); c.holes += old
+        for (y in 0 until c.pagesY) c.holes += y * 1000
+        for (i in items) i.pageX++
+        shiftPageKeys(1)
+        c.homeX++
+        if (c.newAppPageX > 0) c.newAppPageX++
+    }
+
+    /** Adds a row of (empty) page slots on top: every page moves one row down. */
+    fun insertRowTop() {
+        val c = config
+        c.pagesY++
+        val old = c.holes.map { it + 1000 }
+        c.holes.clear(); c.holes += old
+        for (x in 0 until c.pagesX) c.holes += x
+        for (i in items) i.pageY++
+        shiftPageKeys(1000)
+        c.homeY++
+        if (c.newAppPageY > 0) c.newAppPageY++
+    }
+
+    /** True if page ([px], [py]) can be removed: it exists, is empty, isn't the last one. */
+    fun canRemovePage(px: Int, py: Int): Boolean {
+        val c = config
+        if (!c.navExists(px, py) || itemsOn(px, py).isNotEmpty()) return false
+        var n = 0
+        for (y in 0 until c.pagesY) for (x in 0 until c.pagesX) if (c.navExists(x, y)) n++
+        return n > 1
+    }
+
+    /**
+     * Creates a hidden page (in a new bottom row) that replaces page [tKey] when you arrive at it
+     * from page [sKey]. Returns false if that rule already exists or the matrix is full.
+     */
+    fun addHiddenPage(sKey: Int, tKey: Int): Boolean {
+        val c = config
+        if (c.redirects.any { it[0] == sKey && it[1] == tKey } || c.pagesY >= LauncherConfig.MAX_PAGES) return false
+        val y = c.pagesY
+        c.pagesY++
+        for (x in 1 until c.pagesX) c.holes += y * 1000 + x
+        val h = y * 1000
+        c.hiddenPages += h
+        c.redirects += intArrayOf(sKey, tKey, h)
+        return true
+    }
+
+    fun canRemoveHiddenPage(key: Int) = key in config.hiddenPages && itemsOn(key % 1000, key / 1000).isEmpty()
+
+    fun removeHiddenPage(key: Int) {
+        val c = config
+        if (!canRemoveHiddenPage(key)) return
+        c.hiddenPages.remove(key)
+        c.redirects.removeAll { it[2] == key }
+        c.holes += key
+        while (c.pagesY > 1 && (0 until c.pagesX).none { c.pageExists(it, c.pagesY - 1) }) {
+            c.pagesY--; c.holes.removeAll { it / 1000 >= c.pagesY }
+        }
+    }
+
+    /** Removes an empty page (leaves a hole) and trims fully empty trailing columns / rows. */
+    fun removePage(px: Int, py: Int) {
+        val c = config
+        if (!canRemovePage(px, py)) return
+        c.holes += py * 1000 + px
+        while (c.pagesX > 1 && (0 until c.pagesY).none { c.pageExists(c.pagesX - 1, it) }) {
+            c.pagesX--; c.holes.removeAll { it % 1000 >= c.pagesX }
+        }
+        while (c.pagesY > 1 && (0 until c.pagesX).none { c.pageExists(it, c.pagesY - 1) }) {
+            c.pagesY--; c.holes.removeAll { it / 1000 >= c.pagesY }
+        }
+        if (!c.pageExists(c.homeX, c.homeY)) c.firstPage()?.let { c.homeX = it.first; c.homeY = it.second }
     }
 
     fun itemsOn(px: Int, py: Int) = items.filter { it.pageX == px && it.pageY == py }
@@ -375,18 +500,24 @@ class WorkspaceModel {
         val c = config
         var changed = false
         // Default page must stay inside the page matrix if it shrank.
-        val hx = c.homeX.coerceIn(0, c.pagesX - 1)
-        val hy = c.homeY.coerceIn(0, c.pagesY - 1)
+        c.holes.removeAll { it % 1000 >= c.pagesX || it / 1000 >= c.pagesY }
+        if (c.firstPage() == null) { c.holes.clear(); c.hiddenPages.clear(); c.redirects.clear(); changed = true }
+        c.hiddenPages.removeAll { !c.pageExists(it % 1000, it / 1000) }
+        c.redirects.removeAll { !c.pageExists(it[0] % 1000, it[0] / 1000) || it[2] !in c.hiddenPages }
+        var hx = c.homeX.coerceIn(0, c.pagesX - 1)
+        var hy = c.homeY.coerceIn(0, c.pagesY - 1)
+        if (!c.navExists(hx, hy)) c.firstPage()?.let { hx = it.first; hy = it.second }
         if (hx != c.homeX || hy != c.homeY) { c.homeX = hx; c.homeY = hy; changed = true }
         for (item in items) {
             when (item) {
-                is GridItem -> if (item.pageX !in 0 until c.pagesX || item.pageY !in 0 until c.pagesY ||
+                is GridItem -> if (!c.pageExists(item.pageX, item.pageY) ||
                     item.cellX !in 0 until c.columns || item.cellY !in 0 until c.rows
                 ) item.needsPlacement = true
 
                 is WidgetItem -> {
-                    val px = item.pageX.coerceIn(0, c.pagesX - 1)
-                    val py = item.pageY.coerceIn(0, c.pagesY - 1)
+                    var px = item.pageX.coerceIn(0, c.pagesX - 1)
+                    var py = item.pageY.coerceIn(0, c.pagesY - 1)
+                    if (!c.pageExists(px, py)) { px = hx; py = hy }
                     if (px != item.pageX || py != item.pageY) {
                         item.pageX = px; item.pageY = py; changed = true
                     }
@@ -396,7 +527,11 @@ class WorkspaceModel {
         val pending = items.filterIsInstance<GridItem>().filter { it.needsPlacement }
         if (pending.isNotEmpty()) {
             // New/orphaned apps go to the default (home) page first, then wrap onward.
-            placeItems(pending, pageWdp, pageHdp, c.homeX, c.homeY)
+            val tx = if (c.newAppPageX > 0 && c.newAppPageY > 0 && c.pageExists(c.newAppPageX - 1, c.newAppPageY - 1))
+                c.newAppPageX - 1 else c.homeX
+            val ty = if (tx != c.homeX || (c.newAppPageX > 0 && c.newAppPageY > 0 && c.pageExists(c.newAppPageX - 1, c.newAppPageY - 1)))
+                c.newAppPageY - 1 else c.homeY
+            placeItems(pending, pageWdp, pageHdp, tx, ty)
             changed = true
         }
         return changed
@@ -447,7 +582,7 @@ class WorkspaceModel {
                 // so a full start page never sends apps back to page (1,1).
                 val sx = startX.coerceIn(0, c.pagesX - 1)
                 val sy = startY.coerceIn(0, c.pagesY - 1)
-                val order = (0 until c.pagesX * c.pagesY).sortedWith(
+                val order = (0 until c.pagesX * c.pagesY).filter { c.navExists(it % c.pagesX, it / c.pagesX) }.sortedWith(
                     compareBy({ abs(it % c.pagesX - sx) + abs(it / c.pagesX - sy) }, { it })
                 )
                 search@ for (l in order) {
@@ -465,7 +600,10 @@ class WorkspaceModel {
                         break@search
                     }
                 }
-                if (!placed) c.pagesX++ // out of room: grow the page matrix
+                if (!placed) {
+                    // out of room: grow the page matrix by a column
+                    c.pagesX++
+                }
             }
         }
     }

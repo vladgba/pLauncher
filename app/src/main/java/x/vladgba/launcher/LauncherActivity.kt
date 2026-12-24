@@ -115,6 +115,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     /** Folder an app is being dragged out of. */
     private var dragSourceFolder: FolderItem? = null
     private var dragSourceDock: GridItem? = null
+    private var dragSourceDockWidget: DockWidget? = null
     private var dragSourceDrawer: String? = null
     private var dockEdgeDirection = 0
     private val dockEdgeFlip = object : Runnable {
@@ -409,7 +410,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             indicator.layoutParams = it
         }
         val pad = dpi(c.edgePadding.toFloat())
-        val indicatorHeight = when (c.indicatorStyle) {
+        val indicatorHeight = if (c.indicatorOverlay) 0 else when (c.indicatorStyle) {
             "hidden" -> 0
             "numbers" -> dpi(((c.indicatorSize + 7) * 1.6f + 4f))
             else -> dpi((c.pagesY * c.indicatorSize + (c.pagesY + 1) * 5 + 4).toFloat())
@@ -532,6 +533,42 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         if (moved.isNotEmpty()) save()
     }
 
+    /** Long-press drag of a dock widget: to another dock spot (reorder) or onto a home page. */
+    private fun startDockWidgetDrag(dw: DockWidget, view: View, rawX: Float, rawY: Float): Boolean {
+        if (view.width <= 0 || view.height <= 0) return false
+        val d = resources.displayMetrics.density
+        val bmp = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        try { view.draw(android.graphics.Canvas(bmp)) } catch (_: Exception) {}
+        val preview = android.widget.ImageView(this).apply { setImageBitmap(bmp) }
+        val item = WidgetItem(-1, dw.appWidgetId, dw.provider).apply { w = view.width / d; h = view.height / d }
+        preview.tag = item
+        dragSourceDockWidget = dw
+        val at = IntArray(2)
+        view.getLocationOnScreen(at)
+        // Keep the finger where it grabbed the widget, so it doesn't jump sideways.
+        val ok = workspace.beginExternalDrag(item, preview, view.width, view.height, rawX, rawY,
+            (rawX - at[0]).coerceIn(0f, view.width.toFloat()), (rawY - at[1]).coerceIn(0f, view.height.toFloat()))
+        if (!ok) dragSourceDockWidget = null
+        return ok
+    }
+
+    /** Lets the user stretch a dock widget over more (or fewer) slots of its dock page. */
+    private fun chooseDockWidgetWidth(dw: DockWidget) {
+        val cols = model.config.dockColumns
+        val items = Array(cols) { getString(R.string.dock_widget_slots, it + 1, cols) }
+        Dialogs.pickFromList(this, getString(R.string.dock_widget_width), items) { i ->
+            val slots = i + 1
+            val pageStart = dw.slot / cols * cols
+            val slot = min(dw.slot, pageStart + cols - slots)
+            if (model.dockWidgets.any { it !== dw && slot < it.slot + it.slots && it.slot < slot + slots }) {
+                toast(getString(R.string.dock_widget_overlap))
+            } else {
+                dw.slot = slot; dw.slots = slots
+                save(); rebuildDock()
+            }
+        }
+    }
+
     private fun createDockWidgetView(dw: DockWidget): View {
         val info = if (dw.appWidgetId == WidgetItem.NO_WIDGET_ID) null else widgetManager.getAppWidgetInfo(dw.appWidgetId)
         val v: View = try {
@@ -550,19 +587,54 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 setTextColor(Color.WHITE); gravity = Gravity.CENTER; textSize = 12f
             }
         }
-        v.setOnLongClickListener {
-            if (isLayoutLocked()) { toast(getString(R.string.i18n_layout_is_locked)); return@setOnLongClickListener true }
+        fun showMenu() {
             val pm = PopupMenu(Palette.menuContext(this), v)
             pm.menu.add(0, 1, 0, getString(R.string.extra_remove_from_dock))
-            pm.setOnMenuItemClickListener {
+            pm.menu.add(0, 2, 1, getString(R.string.dock_widget_to_home))
+            pm.menu.add(0, 3, 2, getString(R.string.dock_widget_width))
+            pm.setOnMenuItemClickListener { mi ->
+                if (mi.itemId == 2) { undockWidget(dw); return@setOnMenuItemClickListener true }
+                if (mi.itemId == 3) { chooseDockWidgetWidth(dw); return@setOnMenuItemClickListener true }
                 model.dockWidgets.remove(dw)
                 if (dw.appWidgetId != WidgetItem.NO_WIDGET_ID) widgetHost.deleteAppWidgetId(dw.appWidgetId)
                 save(); rebuildDock(); true
             }
             pm.show()
-            true
         }
-        return v
+        // Widgets have clickable children that swallow touches, so the long press is detected
+        // by a wrapper that sees every event before they do.
+        val frame = LongPressFrame(this)
+        frame.addView(v, FrameLayout.LayoutParams(-1, -1))
+        var startX = 0f; var startY = 0f
+        var dragging = false; var moved = false
+        frame.onLongPress = { rawX, rawY ->
+            frame.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (isLayoutLocked()) toast(getString(R.string.i18n_layout_is_locked))
+            else if (startDockWidgetDrag(dw, frame, rawX, rawY)) {
+                frame.alpha = 0.35f
+                dragging = true; moved = false
+                startX = rawX; startY = rawY
+            } else showMenu()
+        }
+        frame.onHeldEvent = { ev ->
+            if (dragging) when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    if (hypot(ev.rawX - startX, ev.rawY - startY) > ViewConfiguration.get(this).scaledTouchSlop) moved = true
+                    externalDragMove(ev.rawX, ev.rawY)
+                    updateDockEdge(ev.rawX, ev.rawY)
+                }
+                MotionEvent.ACTION_UP -> {
+                    dragging = false
+                    stopDockEdge(); frame.alpha = 1f
+                    if (!moved) { externalDragEnd(true); frame.post { showMenu() } } else externalDragEnd(false)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    dragging = false
+                    stopDockEdge(); frame.alpha = 1f; externalDragEnd(true)
+                }
+            }
+        }
+        return frame
     }
 
     private fun overDock(rawX: Float, rawY: Float): Boolean {
@@ -581,6 +653,18 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         val maxSlots = dockPages.childCount.coerceAtLeast(1) * model.config.dockColumns
         return ((dockScroll.scrollX + x) / (dockPageWidth.toFloat() / model.config.dockColumns))
             .toInt().coerceIn(0, maxSlots - 1)
+    }
+
+    /** First slot for a [slots]-wide widget whose middle is at screen x [rawX], kept on one dock page. */
+    private fun dockStartSlot(rawX: Float, slots: Int): Int {
+        val cols = model.config.dockColumns
+        if (dockPageWidth <= 0) return 0
+        val p = IntArray(2)
+        dockScroll.getLocationOnScreen(p)
+        val x = (rawX - p[0]).coerceIn(0f, dockPageWidth - 1f)
+        val pos = (dockScroll.scrollX + x) / (dockPageWidth.toFloat() / cols)
+        val pageStart = pos.toInt() / cols * cols
+        return Math.round(pos - slots / 2f).coerceIn(pageStart, pageStart + cols - slots)
     }
 
     private fun trimDock() {
@@ -1259,12 +1343,78 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
     override fun onDockDrop(item: HomeItem, rawX: Float, rawY: Float): Boolean {
         stopDockEdge()
         if (!overDock(rawX, rawY)) return false
+        if (item is WidgetItem) return dockHomeWidget(item, rawX)
         if (item !is GridItem || item.cellsCovered > 1) return false
         dragSourceFolder = null
         dragSourceDrawer = null
         if (item is AppItem) moveToDock(item.component, dockIndexAt(rawX))
         else moveItemToDock(item, dockIndexAt(rawX))
         return true
+    }
+
+    /**
+     * One-row widgets fit in the dock. Providers report heights inconsistently (a "2×1" widget
+     * often asks for more dp than our grid cell), so any of these is enough: it is currently
+     * sized to one row, it declares one row, or it can be shrunk to one row.
+     */
+    private fun fitsDock(info: AppWidgetProviderInfo?, currentHdp: Float?): Boolean {
+        val d = resources.displayMetrics.density
+        val row = max(workspace.contentSizeDp().second / model.config.rows, model.config.dockHeight.toFloat()) * 1.25f
+        if (currentHdp != null && currentHdp <= row) return true
+        if (info == null) return false
+        if (Build.VERSION.SDK_INT >= 31 && info.targetCellHeight == 1) return true
+        if (info.resizeMode and AppWidgetProviderInfo.RESIZE_VERTICAL != 0 &&
+            info.minResizeHeight > 0 && info.minResizeHeight / d <= row) return true
+        return info.minHeight / d <= row
+    }
+
+    /** A widget dragged from the home screen onto the dock: it becomes a dock widget (same widget id). */
+    private fun dockHomeWidget(item: WidgetItem, rawX: Float): Boolean {
+        val src = dragSourceDockWidget
+        if (src != null) {
+            // Moving a dock widget to another dock spot.
+            val c = model.config
+            val slot = dockStartSlot(rawX, src.slots)
+            if (model.dockWidgets.any { it !== src && slot < it.slot + it.slots && it.slot < slot + src.slots }) {
+                toast(getString(R.string.dock_widget_overlap)); return false
+            }
+            src.slot = slot
+            dragSourceDockWidget = null
+            save(); rebuildDock()
+            return true
+        }
+        if (item.needsRestore || dockPageWidth <= 0) return false
+        val c = model.config
+        val d = resources.displayMetrics.density
+        val info = widgetManager.getAppWidgetInfo(item.appWidgetId)
+        if (!fitsDock(info, item.h)) { toast(getString(R.string.dock_widget_too_tall)); return false }
+        val slotDp = dockPageWidth.toFloat() / c.dockColumns / d
+        val slots = Math.ceil((item.w / slotDp - 0.1).toDouble()).toInt().coerceIn(1, c.dockColumns)
+        val slot = dockStartSlot(rawX, slots)
+        if (model.dockWidgets.any { slot < it.slot + it.slots && it.slot < slot + slots }) {
+            toast(getString(R.string.dock_widget_overlap)); return false
+        }
+        model.items.remove(item)
+        model.dockWidgets += DockWidget(model.newId(), item.appWidgetId, item.provider, slot, slots)
+        saveAndSync()
+        rebuildDock()
+        return true
+    }
+
+    /** A dock widget moves back to the current home page as a normal widget (same widget id). */
+    private fun undockWidget(dw: DockWidget) {
+        val d = resources.displayMetrics.density
+        val (pw, ph) = workspace.contentSizeDp()
+        val item = WidgetItem(model.newId(), dw.appWidgetId, dw.provider)
+        item.w = (dockPageWidth.toFloat() / model.config.dockColumns * dw.slots / d).coerceIn(MIN_WIDGET_DP, pw)
+        item.h = model.config.dockHeight.toFloat().coerceIn(MIN_WIDGET_DP, ph)
+        item.x = (pw - item.w) / 2; item.y = (ph - item.h) / 2
+        item.pageX = workspace.curX; item.pageY = workspace.curY
+        model.dockWidgets.remove(dw)
+        model.bringToFront(item)
+        model.items += item
+        saveAndSync()
+        rebuildDock()
     }
 
     override fun isDockHover(rawX: Float, rawY: Float): Boolean {
@@ -1790,9 +1940,28 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         stopDockEdge()
         val source = dragSourceFolder
         val dockSource = dragSourceDock
+        val dockWidgetSource = dragSourceDockWidget
         val drawerSource = dragSourceDrawer
         val widgetInfo = dragWidgetInfo
         dragSourceFolder = null; dragSourceDock = null; dragSourceDrawer = null; dragWidgetInfo = null
+        dragSourceDockWidget = null
+
+        if (item is WidgetItem && dockWidgetSource != null) {
+            // A dock widget dropped on a home page: it becomes a normal widget there.
+            if (cancelled) return
+            val real = WidgetItem(model.newId(), dockWidgetSource.appWidgetId, dockWidgetSource.provider).apply {
+                x = item.x; y = item.y; w = item.w; h = item.h
+                pageX = item.pageX; pageY = item.pageY
+                snap = config.snapNewWidgets
+            }
+            if (real.snap) { val (pw, ph) = workspace.contentSizeDp(); real.snapToGrid(pw, ph, config.columns, config.rows) }
+            model.dockWidgets.remove(dockWidgetSource)
+            model.bringToFront(real)
+            model.items += real
+            saveAndSync()
+            rebuildDock()
+            return
+        }
 
         if (item is AppItem && drawerSource != null) {
             if (cancelled) return
@@ -1836,9 +2005,10 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
                 val slotDp = dockPageWidth.toFloat() / model.config.dockColumns / d
                 val slots = Math.ceil((widgetInfo.minWidth / d / slotDp - 0.1).toDouble()).toInt()
                     .coerceIn(1, model.config.dockColumns)
-                val idx = dockIndexAt(lastDragX)
-                val pageStart = idx / model.config.dockColumns * model.config.dockColumns
-                val slot = min(idx, pageStart + model.config.dockColumns - slots)
+                if (!fitsDock(widgetInfo, null)) {
+                    toast(getString(R.string.dock_widget_too_tall)); return
+                }
+                val slot = dockStartSlot(lastDragX, slots)
                 if (model.dockWidgets.any { slot < it.slot + it.slots && it.slot < slot + slots }) {
                     toast("Another widget is already there"); return
                 }
@@ -1856,7 +2026,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
      * Long-press menu for an app: its shortcuts first, then actions.
      * [homeItem] is set for icons on the home screen (adds z-order / folder / gestures).
      */
-    fun showAppMenu(component: String, anchor: View, homeItem: AppItem?, onAction: () -> Unit = {}) {
+    fun showAppMenu(component: String, anchor: View, homeItem: AppItem?, extra: List<Pair<String, () -> Unit>> = emptyList(), onAction: () -> Unit = {}) {
         val pkg = ComponentName.unflattenFromString(component)?.packageName ?: return
         val pm = PopupMenu(Palette.menuContext(this), anchor)
         val m = pm.menu
@@ -1882,11 +2052,14 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
             m.add(2, M_DRAWER, o++, if (component in model.drawerOnly || component in model.hidden) getString(R.string.i18n_move_to_home) else getString(R.string.i18n_move_to_app_drawer))
             m.add(2, M_HIDE, o++, if (component in model.hidden) getString(R.string.i18n_unhide_app) else getString(R.string.i18n_hide_app))
         }
+        extra.forEachIndexed { i, e -> m.add(2, M_EXTRA_BASE + i, o++, e.first) }
         m.add(2, M_UNINSTALL, o, getString(R.string.i18n_uninstall))
         pm.setOnMenuItemClickListener { mi ->
             if (mi.hasSubMenu()) return@setOnMenuItemClickListener false // let it open
             val id = mi.itemId
-            if (id >= M_SHORTCUT_BASE) {
+            if (id in M_EXTRA_BASE until M_EXTRA_BASE + extra.size) {
+                extra[id - M_EXTRA_BASE].second()
+            } else if (id >= M_SHORTCUT_BASE) {
                 val sc = list[id - M_SHORTCUT_BASE]
                 startShortcut(sc.`package`, sc.id, anchor)
             } else when (id) {
@@ -1965,6 +2138,8 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
 
     val hiddenApps: Set<String> get() = model.hidden
     val drawerOnlyApps: Set<String> get() = model.drawerOnly
+    val drawerFolders: MutableList<x.vladgba.launcher.model.DrawerFolder> get() = model.drawerFolders
+    fun newModelId(): Long = model.newId()
 
     /**
      * Applies a new hidden set: newly hidden apps leave the home screen and folders
@@ -2198,6 +2373,7 @@ class LauncherActivity : Activity(), WorkspaceView.Callbacks {
         private const val STATE_ICON_COMPONENT = "pending_icon_component"
         private const val ICON_PX = 256
         private const val CROP_MAX_PX = 2048
+        private const val M_EXTRA_BASE = 950
         private const val M_SHORTCUT_BASE = 1000
         const val MIN_WIDGET_DP = 40f
         private const val M_SNAP = 20

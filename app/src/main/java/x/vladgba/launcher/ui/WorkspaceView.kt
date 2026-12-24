@@ -658,7 +658,7 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
         v.x = x - dragOffX
         v.y = y - dragOffY
         if (dragMoved) {
-            if (dragItem is AppItem && callbacks.isDockHover(rawX, rawY)) {
+            if (callbacks.isDockHover(rawX, rawY)) { // over the dock: no page-edge flips or new pages
                 edgeDir = 0
                 removeCallbacks(edgeFlip)
             } else updateEdge(x, y)
@@ -795,13 +795,15 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
             }
         }
 
+        // Widgets are placed in the dock by where their middle is, not where the finger holds them.
+        val dockX = if (item is WidgetItem) dragLayerLoc[0] + v.x + v.width / 2f else dragRawX
         v.animate().cancel()
         v.scaleX = 1f; v.scaleY = 1f; v.alpha = 1f
         dragLayer.removeView(v)
         v.translationX = 0f; v.translationY = 0f
 
-        if (dragMoved && !cancelling && item is GridItem && item.cellsCovered == 1 &&
-            callbacks.onDockDrop(item, dragRawX, dragRawY)) {
+        if (dragMoved && !cancelling && (item is GridItem && item.cellsCovered == 1 || item is WidgetItem) &&
+            callbacks.onDockDrop(item, dockX, dragRawY)) {
             external = false
             if (pendingSync) { pendingSync = false; sync() }
             return
@@ -840,15 +842,16 @@ class WorkspaceView(context: Context, private val dragLayer: FrameLayout) : View
      * Starts dragging [v] (not yet attached anywhere) for [item], which is not in the model.
      * The caller owns the touch stream and forwards it via [externalDragMove] / [externalDragEnd].
      */
-    fun beginExternalDrag(item: HomeItem, v: View, w: Int, h: Int, rawX: Float, rawY: Float): Boolean {
+    fun beginExternalDrag(item: HomeItem, v: View, w: Int, h: Int, rawX: Float, rawY: Float,
+                          grabX: Float = w / 2f, grabY: Float = h / 2f): Boolean {
         if (mode == Mode.DRAG || locked) return false
         removeCallbacks(longPress)
         finishScrollNow()
         dragLayer.getLocationOnScreen(dragLayerLoc)
         dragLayer.addView(v, FrameLayout.LayoutParams(w, h))
         v.layout(0, 0, w, h)
-        dragOffX = w / 2f
-        dragOffY = h / 2f
+        dragOffX = grabX
+        dragOffY = grabY
         v.translationX = rawX - dragLayerLoc[0] - dragOffX
         v.translationY = rawY - dragLayerLoc[1] - dragOffY
         v.alpha = 0.9f

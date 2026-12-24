@@ -47,6 +47,9 @@ sealed class GridItem(id: Long) : HomeItem(id) {
 /** A widget in the dock: fills [slots] neighbouring dock slots starting at [slot] (never crossing a dock page). */
 class DockWidget(val id: Long, var appWidgetId: Int, val provider: String, var slot: Int, var slots: Int)
 
+/** A folder inside the app drawer (separate from home screen folders). */
+class DrawerFolder(val id: Long, var title: String, val apps: MutableList<String>)
+
 class AppItem(id: Long, val component: String) : GridItem(id)
 
 class FolderItem(id: Long, var title: String, val apps: MutableList<String>) : GridItem(id)
@@ -148,6 +151,7 @@ class LauncherConfig {
     var labelPosition = "below" // below | overlay
     var edgePadding = 0      // dp, in addition to system insets
     var widgetCornerRadius = 0 // dp
+    var indicatorOverlay = false // draw the page indicator over the icons instead of reserving space
     var indicatorStyle = "dots" // dots | numbers | hidden
     var indicatorSize = 6     // dp
     var dockEnabled = true
@@ -193,7 +197,7 @@ class LauncherConfig {
         .put("homeX", homeX).put("homeY", homeY)
         .put("folderColumns", folderColumns).put("folderRows", folderRows)
         .put("homeAction", homeAction).put("layoutLocked", layoutLocked).put("colorMode", colorMode)
-        .put("iconShape", iconShape).put("snapNewWidgets", snapNewWidgets).put("diagonalSwipe", diagonalSwipe).put("freeScroll", freeScroll)
+        .put("iconShape", iconShape).put("snapNewWidgets", snapNewWidgets).put("diagonalSwipe", diagonalSwipe).put("freeScroll", freeScroll).put("indicatorOverlay", indicatorOverlay)
         .put("searchBar", searchBar).put("searchMode", searchMode)
         .put("aggressiveMemory", aggressiveMemory)
         .put("iconCompression", iconCompression)
@@ -244,6 +248,7 @@ class LauncherConfig {
         snapNewWidgets = o.optBoolean("snapNewWidgets", snapNewWidgets)
         diagonalSwipe = o.optBoolean("diagonalSwipe", diagonalSwipe)
         freeScroll = o.optBoolean("freeScroll", freeScroll)
+        indicatorOverlay = o.optBoolean("indicatorOverlay", indicatorOverlay)
         searchBar = o.optString("searchBar", searchBar).takeIf { it in SEARCH_BARS } ?: "top"
         searchMode = o.optString("searchMode", searchMode).takeIf { it in SEARCH_MODES } ?: "big"
         aggressiveMemory = o.optBoolean("aggressiveMemory", aggressiveMemory)
@@ -300,6 +305,8 @@ class WorkspaceModel {
     val dockItems = ArrayList<GridItem?>()
     /** Widgets pinned to the dock; their slots hold no dock items. */
     val dockWidgets = ArrayList<DockWidget>()
+    /** Folders shown in the app drawer. */
+    val drawerFolders = ArrayList<DrawerFolder>()
 
     /** Per-app label override (component → text). */
     val customLabels = HashMap<String, String>()
@@ -658,6 +665,9 @@ class WorkspaceModel {
             .put("hidden", JSONArray(hidden.sorted()))
             .put("drawerOnly", JSONArray(drawerOnly.sorted()))
             .put("dockItems", dockArr)
+            .put("drawerFolders", JSONArray().apply {
+                for (f in drawerFolders) put(JSONObject().put("id", f.id).put("title", f.title).put("apps", JSONArray(f.apps)))
+            })
             .put("dockWidgets", JSONArray().apply {
                 for (w in dockWidgets) put(JSONObject().put("id", w.id).put("widgetId", w.appWidgetId)
                     .put("provider", w.provider).put("slot", w.slot).put("slots", w.slots))
@@ -737,6 +747,14 @@ class WorkspaceModel {
                     }
                 }
             }
+            root.optJSONArray("drawerFolders")?.let { a ->
+                for (i in 0 until a.length()) {
+                    val o = a.optJSONObject(i) ?: continue
+                    val apps = ArrayList<String>()
+                    o.optJSONArray("apps")?.let { x -> for (j in 0 until x.length()) apps += x.getString(j) }
+                    m.drawerFolders += DrawerFolder(o.optLong("id"), o.optString("title", "Folder"), apps)
+                }
+            }
             root.optJSONArray("dockWidgets")?.let { a ->
                 for (i in 0 until a.length()) {
                     val o = a.optJSONObject(i) ?: continue
@@ -759,7 +777,7 @@ class WorkspaceModel {
                 itemFromJson(arr.getJSONObject(i))?.let { m.items += it }
             }
             val maxItemId = maxOf(m.items.maxOfOrNull { it.id } ?: 0L, m.dockItems.filterNotNull().maxOfOrNull { it.id } ?: 0L,
-                m.dockWidgets.maxOfOrNull { it.id } ?: 0L)
+                maxOf(m.dockWidgets.maxOfOrNull { it.id } ?: 0L, m.drawerFolders.maxOfOrNull { it.id } ?: 0L))
             m.nextId = max(root.optLong("nextId", 1L), maxItemId + 1)
             return m
         }

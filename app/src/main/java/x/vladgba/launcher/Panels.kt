@@ -24,6 +24,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.text.Editable
 import android.text.TextWatcher
+import x.vladgba.launcher.model.DrawerFolder
 import x.vladgba.launcher.model.FolderItem
 import x.vladgba.launcher.ui.AppIconView
 import x.vladgba.launcher.ui.DragSourcePanel
@@ -56,12 +57,10 @@ object Panels {
         }
         val search = EditText(a).apply { hint = a.getString(R.string.i18n_search_apps); setSingleLine(true) }
         val hidden = CheckBox(a).apply { text = a.getString(R.string.i18n_show_hidden_apps) }
-        val widgetsBtn = android.widget.Button(a).apply { text = a.getString(R.string.i18n_widgets) }
         val contents = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
             background = cardBackground(a)
-            addView(widgetsBtn, LinearLayout.LayoutParams(-1, -2))
             addView(search, LinearLayout.LayoutParams(-1, -2))
             addView(hidden, LinearLayout.LayoutParams(-1, -2))
             addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -69,48 +68,157 @@ object Panels {
         contents.layoutParams = FrameLayout.LayoutParams(maxW,
             (a.resources.displayMetrics.heightPixels * 0.72f).toInt(), Gravity.CENTER)
         val panel = DragSourcePanel(a, contents)
+        var openId = -1L
+        fun appIcon(component: String) = AppIconView(a).apply {
+            this.icon = a.iconFor(component)
+            label = a.labelFor(component)
+            showLabel = true
+            labelSizeSp = cfg.labelSize.toFloat()
+            labelPosition = cfg.labelPosition
+            iconScale = cfg.iconScale / 100f
+            shape = cfg.iconShape
+            labelColor = Palette.cardText
+            labelShadow = cfg.labelShadow
+            labelShadowStrength = cfg.labelShadowStrength
+            tag = component
+            setOnClickListener { a.launch(component, it); panel.close() }
+        }
+        lateinit var refreshRef: () -> Unit
         fun refresh() {
             grid.removeAllViews()
             panel.draggables.clear()
             val query = search.text.toString().trim()
             val shown = a.drawerOnlyApps + (if (hidden.isChecked) a.hiddenApps else emptySet())
-            val apps = shown.mapNotNull { a.apps[it] }.filter {
-                a.labelFor(it.component).contains(query, ignoreCase = true)
-            }.sortedBy { a.labelFor(it.component).lowercase() }
-            for (app in apps) {
-                val component = app.component
-                val icon = AppIconView(a).apply {
-                    this.icon = a.iconFor(component)
-                    label = a.labelFor(component)
-                    showLabel = true
-                    labelSizeSp = cfg.labelSize.toFloat()
-                    labelPosition = cfg.labelPosition
-                    iconScale = cfg.iconScale / 100f
-                    shape = cfg.iconShape
-                    labelColor = Palette.cardText
-                    labelShadow = cfg.labelShadow
-                    labelShadowStrength = cfg.labelShadowStrength
-                    tag = component
-                    setOnClickListener { a.launch(component, it); panel.close() }
+            val folders = a.drawerFolders
+            val inFolder = folders.flatMap { it.apps }.toHashSet()
+            fun sorted(list: Collection<String>) = list.mapNotNull { a.apps[it] }
+                .sortedBy { a.labelFor(it.component).lowercase() }
+            val searching = query.isNotEmpty()
+            val open = if (searching) null else folders.firstOrNull { it.id == openId }
+            if (open == null) openId = -1L
+            val apps = when {
+                searching -> sorted(shown).filter { a.labelFor(it.component).contains(query, ignoreCase = true) }
+                open != null -> sorted(open.apps.filter { it in shown })
+                else -> sorted(shown.filter { it !in inFolder })
+            }
+            if (open != null) {
+                val back = TextView(a).apply {
+                    text = "←  " + open.title
+                    textSize = 17f
+                    setTextColor(Palette.cardText)
+                    setPadding(a.dpi(8f), a.dpi(10f), a.dpi(8f), a.dpi(10f))
+                    setOnClickListener { openId = -1L; refreshRef() }
                 }
+                grid.addView(back, GridLayout.LayoutParams(GridLayout.spec(0, 1), GridLayout.spec(0, cols)).apply {
+                    width = cellW * cols; height = -2
+                })
+            } else if (!searching) {
+                for (f in folders.sortedBy { it.title.lowercase() }) {
+                    val icon = AppIconView(a).apply {
+                        folderIcons = f.apps.filter { it in shown }.mapNotNull { a.iconFor(it) }
+                        label = f.title
+                        showLabel = true
+                        labelSizeSp = cfg.labelSize.toFloat()
+                        labelPosition = cfg.labelPosition
+                        iconScale = cfg.iconScale / 100f
+                        shape = cfg.iconShape
+                        labelColor = Palette.cardText
+                        labelShadow = cfg.labelShadow
+                        labelShadowStrength = cfg.labelShadowStrength
+                        tag = "folder:" + f.id
+                        setOnClickListener { openId = f.id; refreshRef() }
+                    }
+                    grid.addView(icon, GridLayout.LayoutParams().apply { width = cellW; height = cellH })
+                    panel.draggables += icon
+                }
+            }
+            for (app in apps) {
+                val icon = appIcon(app.component)
                 grid.addView(icon, GridLayout.LayoutParams().apply { width = cellW; height = cellH })
                 panel.draggables += icon
             }
+            scroll.scrollTo(0, 0)
         }
-        widgetsBtn.setOnClickListener { panel.close(); pickWidget(a) }
+        refreshRef = ::refresh
+        val newFolderBtn = android.widget.Button(a).apply {
+            text = "+ " + a.getString(R.string.drawer_new_folder)
+            setOnClickListener {
+                promptText(a, a.getString(R.string.drawer_new_folder), "") { name ->
+                    a.drawerFolders += DrawerFolder(a.newModelId(), name.ifBlank { a.getString(R.string.i18n_folder) }, ArrayList())
+                    a.save(); refreshRef()
+                }
+            }
+        }
+        contents.addView(newFolderBtn, 1, LinearLayout.LayoutParams(-1, -2))
+        fun addToFolder(component: String) {
+            val folders = a.drawerFolders
+            val names = (listOf("➕  " + a.getString(R.string.drawer_new_folder)) + folders.map { it.title }).toTypedArray()
+            Dialogs.pickFromList(a, a.getString(R.string.drawer_add_to_folder), names) { i ->
+                folders.forEach { it.apps.remove(component) }
+                if (i == 0) {
+                    promptText(a, a.getString(R.string.drawer_new_folder), "") { name ->
+                        folders += DrawerFolder(a.newModelId(), name.ifBlank { a.getString(R.string.i18n_folder) }, arrayListOf(component))
+                        a.save(); refreshRef()
+                    }
+                } else {
+                    folders[i - 1].apps += component
+                    a.save(); refreshRef()
+                }
+            }
+        }
+        fun folderMenu(v: View, f: DrawerFolder) {
+            val pm = android.widget.PopupMenu(Palette.menuContext(a), v)
+            pm.menu.add(0, 1, 0, a.getString(R.string.drawer_rename_folder))
+            pm.menu.add(0, 2, 1, a.getString(R.string.drawer_delete_folder))
+            pm.setOnMenuItemClickListener {
+                if (it.itemId == 1) promptText(a, a.getString(R.string.drawer_rename_folder), f.title) { name ->
+                    f.title = name.ifBlank { f.title }; a.save(); refreshRef()
+                } else {
+                    a.drawerFolders.remove(f); a.save(); refreshRef()
+                }
+                true
+            }
+            pm.show()
+        }
         hidden.setOnCheckedChangeListener { _, _ -> refresh() }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refresh() }
             override fun afterTextChanged(s: Editable?) {}
         })
-        panel.onItemMenu = { v -> a.showAppMenu(v.tag as String, v, homeItem = null) { panel.close() } }
-        panel.onDragStart = { v, rx, ry -> a.startDrawerAppDrag(v.tag as String, rx, ry) }
+        panel.onItemMenu = { v ->
+            val tag = v.tag as String
+            if (tag.startsWith("folder:")) {
+                a.drawerFolders.firstOrNull { "folder:" + it.id == tag }?.let { folderMenu(v, it) }
+            } else {
+                val extra = ArrayList<Pair<String, () -> Unit>>()
+                var extraUsed = false
+                extra += a.getString(R.string.drawer_add_to_folder) to { extraUsed = true; addToFolder(tag) }
+                if (a.drawerFolders.any { tag in it.apps }) extra += a.getString(R.string.drawer_remove_from_folder) to {
+                    extraUsed = true
+                    a.drawerFolders.forEach { it.apps.remove(tag) }; a.save(); refreshRef()
+                }
+                a.showAppMenu(tag, v, homeItem = null, extra = extra) { if (!extraUsed) panel.close() }
+            }
+        }
+        panel.onDragStart = { v, rx, ry ->
+            val tag = v.tag as String
+            if (tag.startsWith("folder:")) false else a.startDrawerAppDrag(tag, rx, ry)
+        }
         panel.onDragMove = { rx, ry -> a.externalDragMove(rx, ry) }
         panel.onDragEnd = { cancelled -> a.externalDragEnd(cancelled) }
         refresh()
         a.showPanel(panel)
         return panel
+    }
+
+    private fun promptText(a: LauncherActivity, title: String, initial: String, onOk: (String) -> Unit) {
+        val input = EditText(a).apply { setText(initial); setSingleLine(true); setSelection(text.length) }
+        android.app.AlertDialog.Builder(Palette.ui(a), Palette.dialogTheme)
+            .setTitle(title).setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ -> onOk(input.text.toString().trim()) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     // ================================================================= folder

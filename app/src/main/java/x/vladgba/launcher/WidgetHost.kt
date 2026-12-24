@@ -100,3 +100,50 @@ class LauncherWidgetHostView(context: Context) : AppWidgetHostView(context) {
         }
     }
 }
+
+/**
+ * Detects a long press even over clickable children. After it fires, the children get a cancel
+ * and the rest of the gesture goes to [onHeldEvent].
+ */
+class LongPressFrame(context: Context) : android.widget.FrameLayout(context) {
+    var onLongPress: (Float, Float) -> Unit = { _, _ -> }
+    var onHeldEvent: (android.view.MotionEvent) -> Unit = {}
+    private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var held = false
+    private val longPress = Runnable {
+        held = true
+        parent?.requestDisallowInterceptTouchEvent(true)
+        val now = android.os.SystemClock.uptimeMillis()
+        val cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        super.dispatchTouchEvent(cancel)
+        cancel.recycle()
+        onLongPress(downX, downY)
+    }
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val action = ev.actionMasked
+        if (action == android.view.MotionEvent.ACTION_DOWN) {
+            removeCallbacks(longPress)
+            held = false
+            downX = ev.rawX; downY = ev.rawY
+            postDelayed(longPress, android.view.ViewConfiguration.getLongPressTimeout().toLong())
+            super.dispatchTouchEvent(ev)
+            return true // keep receiving the gesture even if no child wants it
+        }
+        if (held) {
+            onHeldEvent(ev)
+            return true
+        }
+        if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL ||
+            kotlin.math.hypot(ev.rawX - downX, ev.rawY - downY) > slop) removeCallbacks(longPress)
+        super.dispatchTouchEvent(ev)
+        return true
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(longPress)
+        super.onDetachedFromWindow()
+    }
+}
